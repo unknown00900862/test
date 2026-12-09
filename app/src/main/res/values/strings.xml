@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Family Safety</string>
+    <string name="capture_service_desc">Lets Family Safety capture periodic screen snapshots for your parent. While active, a permanent notification shows that screen monitoring is on.</string>
+</resources>

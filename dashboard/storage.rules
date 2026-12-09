@@ -1,0 +1,17 @@
+rules_version = '2';
+
+// Cloud Storage rules for Family Safety.
+// Screenshots (and any future media) live under devices/{deviceId}/... . Only signed-in
+// users — the parent dashboard and the monitored device's app, both authenticated with
+// Firebase Auth — may read or write. Everything else is denied.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /devices/{device}/{allPaths=**} {
+      allow read, write: if request.auth != null;
+    }
+    // Deny anything outside devices/ by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="?android:attr/colorBackground"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:padding="32dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="🔒 Family Safety"
+        android:textSize="24sp"
+        android:textStyle="bold"
+        android:paddingBottom="8dp" />
+
+    <TextView
+        android:id="@+id/pinTitle"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Enter PIN to continue"
+        android:textSize="16sp"
+        android:paddingBottom="24dp" />
+
+    <EditText
+        android:id="@+id/pinField"
+        android:layout_width="220dp"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:hint="PIN"
+        android:imeOptions="actionDone"
+        android:inputType="numberPassword"
+        android:maxLength="12"
+        android:textSize="20sp"
+        android:importantForAutofill="no" />
+
+    <Button
+        android:id="@+id/pinOk"
+        android:layout_width="220dp"
+        android:layout_height="wrap_content"
+        android:text="Unlock"
+        android:layout_marginTop="24dp" />
+
+    <Button
+        android:id="@+id/pinCancel"
+        android:layout_width="220dp"
+        android:layout_height="wrap_content"
+        android:text="Cancel"
+        style="?attr/materialButtonOutlinedStyle"
+        android:layout_marginTop="8dp" />
+
+</LinearLayout>

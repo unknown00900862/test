@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/main"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    tools:context=".MainActivity">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="24dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Family Safety — Setup"
+            android:textSize="22sp"
+            android:textStyle="bold"
+            android:paddingBottom="8dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Easiest: tap ALLOW EVERYTHING and approve each prompt. Or use the numbered buttons one by one."
+            android:paddingBottom="16dp" />
+
+        <Button
+            android:id="@+id/btnAllowAll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="✅ ALLOW EVERYTHING (one tap)"
+            android:textStyle="bold"
+            android:layout_marginBottom="16dp" />
+
+        <Button
+            android:id="@+id/btnLocation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="1. Allow Location + Notifications" />
+
+        <Button
+            android:id="@+id/btnBgLocation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="2. Allow Location All The Time" />
+
+        <Button
+            android:id="@+id/btnUsage"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="3. Allow Usage Access (app activity)" />
+
+        <Button
+            android:id="@+id/btnBattery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="4. Allow Run In Background" />
+
+        <Button
+            android:id="@+id/btnScreen"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Old phones only (Android 10 or lower): Screen Capture" />
+
+        <Button
+            android:id="@+id/btnAccessibility"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="5. Enable screen monitoring (Accessibility)" />
+
+        <Button
+            android:id="@+id/btnNotifAccess"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="6. Enable app-call logging (Notification access)" />
+
+        <Button
+            android:id="@+id/btnFiles"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="7. Enable voice/video capture (All files access)" />
+
+        <Button
+            android:id="@+id/btnMediaFolder"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="8. Pick folders to back up (audio/video)" />
+
+        <Button
+            android:id="@+id/btnStart"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="7. START monitoring"
+            android:layout_marginTop="16dp" />
+
+        <Button
+            android:id="@+id/btnKeepRunning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="🔋 Keep it running (important)"
+            android:layout_marginTop="16dp" />
+
+        <Button
+            android:id="@+id/btnProtect"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="🔒 Protect app (PIN + anti-uninstall)"
+            android:textStyle="bold"
+            android:layout_marginTop="16dp" />
+
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Status"
+            android:layout_marginTop="24dp"
+            android:fontFamily="monospace"
+            android:textSize="16sp" />
+
+    </LinearLayout>
+</ScrollView>

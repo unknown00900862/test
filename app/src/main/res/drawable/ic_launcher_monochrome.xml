@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield with a heart-shaped cut-out (evenOdd), tinted by the system -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M54,26 C54,26 66,32 76,33 C77,33 78,34 78,36 C78,50 77,64 70,74 C65,81 60,84 54,87 C48,84 43,81 38,74 C31,64 30,50 30,36 C30,34 31,33 32,33 C42,32 54,26 54,26 Z M54,70 C50,66 40,60 40,51 C40,46 44,42 49,42 C51.5,42 53,43.5 54,45.5 C55,43.5 56.5,42 59,42 C64,42 68,46 68,51 C68,60 58,66 54,70 Z" />
+</vector>

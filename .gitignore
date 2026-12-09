@@ -1,0 +1,30 @@
+# ---- Secrets (NEVER commit — these hold passwords / API secrets) ----
+# Config.kt has the Firebase account password; commit Config.kt.example instead.
+app/src/main/java/com/example/familysafety/Config.kt
+app/google-services.json
+maintenance/config.json
+maintenance/state.json
+maintenance/*.log
+maintenance/*.out
+maintenance/__pycache__/
+
+# ---- Build artifacts & binaries ----
+*.apk
+*.aab
+*.bak
+.gradle/
+build/
+app/build/
+.kotlin/
+local.properties
+
+# ---- Firebase deploy cache ----
+**/.firebase/
+
+# ---- IDE / OS ----
+.idea/
+*.iml
+.DS_Store
+captures/
+.externalNativeBuild/
+.cxx/

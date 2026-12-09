@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Device Admin policy declaration for FamilySafety self-protection.
+
+  Registering an *active* device admin is what stops the app being uninstalled
+  directly: Android refuses to uninstall (and the Play Store "Uninstall" button is
+  disabled) while a device-admin component is active. Deactivating it first routes
+  through the system "Deactivate" screen, which the accessibility service gates
+  behind the PIN overlay.
+
+  Policies are intentionally minimal — force-lock lets the parent remotely/locally
+  lock the phone; watch-login is a harmless no-op used only to make the admin
+  non-trivial. We never wipe, never set a device password, never disable the camera.
+-->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+        <force-lock />
+        <watch-login />
+    </uses-policies>
+</device-admin>

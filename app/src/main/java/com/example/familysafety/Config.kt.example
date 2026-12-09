@@ -1,0 +1,26 @@
+TEMPLATE — copy this file to Config.kt (same folder) and fill in your values.
+Config.kt is git-ignored because it holds the Firebase account password.
+You also need app/google-services.json from the Firebase console (also git-ignored).
+
+package com.example.familysafety
+
+import android.content.Context
+import java.util.UUID
+
+object Config {
+    // ===== FILL THIS IN =====
+    const val LOGIN_EMAIL = "you@example.com"
+    const val LOGIN_PASSWORD = "PUT_YOUR_PASSWORD_HERE"
+    const val DEVICE_NAME = "Kid's Phone"
+    // ========================
+
+    fun deviceId(context: Context): String {
+        val prefs = context.getSharedPreferences("fs_prefs", Context.MODE_PRIVATE)
+        var id = prefs.getString("device_id", null)
+        if (id == null) {
+            id = UUID.randomUUID().toString()
+            prefs.edit().putString("device_id", id).apply()
+        }
+        return id
+    }
+}

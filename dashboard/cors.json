@@ -1,0 +1,10 @@
+[
+  {
+    "origin": [
+      "https://family-safety-82898.web.app",
+      "https://family-safety-82898.firebaseapp.com"
+    ],
+    "method": ["GET"],
+    "maxAgeSeconds": 3600
+  }
+]
