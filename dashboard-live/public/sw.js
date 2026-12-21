@@ -2,9 +2,9 @@
 // App files are fetched NETWORK-FIRST (so a new deploy shows up immediately - no stale versions)
 // and fall back to the saved copy when offline. Data (Firestore) and images (Cloudinary) are not
 // touched here - the Firebase SDK and the browser cache handle those.
-const CACHE = "fs-shell-v3";
+const CACHE = "fs-shell-v6";
 const SHELL = ["/", "/index.html", "/styles.css", "/manifest.webmanifest", "/icons/icon.svg",
-  "/js/app.js", "/js/fb.js", "/js/util.js", "/js/icons.js", "/js/ui.js", "/js/actions.js"];
+  "/js/app.js", "/js/fb.js", "/js/util.js", "/js/icons.js", "/js/ui.js", "/js/actions.js", "/js/player.js"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));

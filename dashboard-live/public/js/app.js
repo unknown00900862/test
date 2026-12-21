@@ -4,14 +4,17 @@ import { auth, db, onAuthStateChanged, signInWithEmailAndPassword, signOut, coll
 import { $, $$, esc, loading, errorBox, sheet } from "./util.js";
 import { icon } from "./icons.js";
 import { enhanceSelect, closeMenus } from "./ui.js";
+import { initPlayer } from "./player.js";
 
 const NAV = [
-  ["overview", "home", "Overview"], ["summary", "clock", "Summary"], ["screens", "image", "Screenshots"], ["chats", "chat", "Chats"], ["events", "link", "Links & text"], ["calls", "phone", "Calls"],
-  ["contacts", "users", "Contacts"], ["media", "headphones", "Audio & video"], ["activity", "apps", "App usage"], ["location", "pin", "Location"],
-  ["important", "star", "Important"], ["deleted", "shield", "Deleted on phone"], ["security", "lock", "Security"], ["backups", "copy", "Backup check"], ["profiles", "camera", "Profile check"], ["report", "report", "Export report"], ["bin", "trash", "Recycle bin"], ["settings", "settings", "Settings"],
+  ["overview", "home", "Overview"], ["parentlink", "family", "Parent Link"], ["summary", "clock", "Summary"], ["screens", "image", "Screenshots"], ["chats", "chat", "Chats"], ["events", "link", "Links & text"], ["calls", "phone", "Calls"],
+  ["contacts", "users", "Contacts"], ["media", "headphones", "Audio & video"], ["listen", "mic", "Listen"], ["activity", "apps", "App usage"], ["location", "pin", "Location"],
+  ["important", "star", "Important"], ["deleted", "shield", "Deleted on phone"], ["security", "lock", "Security"], ["backups", "copy", "Backup check"], ["profiles", "camera", "Profile check"], ["report", "report", "Export report"], ["storage", "grid", "Storage & cleanup"], ["archive", "download", "Archive"], ["bin", "trash", "Recycle bin"], ["settings", "settings", "Settings"],
 ];
 const TABS = ["overview", "screens", "chats", "calls"];   // + "More" on phones
 const ROUTES = NAV.map((n) => n[0]);
+// Sections that manage their own devices (Parent Link) and work with zero FamilySafety devices.
+const NO_DEVICE_ROUTES = ["parentlink", "webtranslate"];
 const state = { devices: [], dev: null, device: {}, cache: new Map(), current: null, token: 0, unsubDevice: null, route: "overview" };
 
 const devName = (id) => (state.devices.find((d) => d.id === id) || {}).name || "Device";
@@ -44,6 +47,15 @@ function applyTheme(t) {
 }
 applyTheme(document.documentElement.dataset.theme || "dark");
 $("#themeBtn").onclick = () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+
+// Background audio player: the header "now playing" pill. Tapping it opens Audio & video (switching
+// device if the clip belongs to another phone) and reveals the playing clip.
+initPlayer({
+  open: (track) => {
+    if (track.dev && track.dev !== state.dev) { const sel = $("#device"); if (sel) sel.value = track.dev; setDevice(track.dev); }
+    if (location.hash === "#/media") route(); else location.hash = "#/media";
+  },
+});
 
 // Upgrade every <select> the moment it appears anywhere (sections render them dynamically).
 new MutationObserver(() => document.querySelectorAll("select:not(.hidden)").forEach((s) => { if (!s._fs) enhanceSelect(s); }))
@@ -84,7 +96,11 @@ async function loadDevices() {
     state.devices = snap.docs.map((d) => ({ id: d.id, name: d.data().displayName || d.data().name || d.id.slice(0, 6) }))
       .sort((a, b) => a.name.localeCompare(b.name));
   } catch (e) { $("#view").innerHTML = errorBox(e); return; }
-  if (!state.devices.length) { $("#view").innerHTML = '<div class="empty"><div class="empty-ic">📱</div>No devices yet.</div>'; return; }
+  if (!state.devices.length) {
+    $("#view").innerHTML = '<div class="empty"><div class="empty-ic">📱</div>No devices yet.<br><a href="#/parentlink">Open Parent Link Management</a></div>';
+    route();
+    return;
+  }
   const sel = $("#device");
   sel.innerHTML = state.devices.map((d) => '<option value="' + esc(d.id) + '">' + esc(d.name) + "</option>").join("");
   const saved = localStorage.getItem("fs_dev");
@@ -112,16 +128,20 @@ function setDevice(id) {
 
 function paintDot() {
   const ls = state.device.lastSeen || 0, age = Date.now() - ls, dot = $("#devDot");
-  dot.className = "dot" + (ls && age < 5 * 60000 ? " on" : ls && age < 60 * 60000 ? " stale" : "");
+  dot.className = "dot" + (ls && age < 12 * 60000 ? " on" : ls && age < 60 * 60000 ? " stale" : "");
   dot.title = ls ? "Last seen " + new Date(ls).toLocaleString() : "Never seen";
 }
 setInterval(paintDot, 30000);
 
 // ---------- router ----------
 async function route() {
-  if (!state.dev) return;
   let r = (location.hash.match(/^#\/(\w+)/) || [])[1] || "overview";
   if (!ROUTES.includes(r)) r = "overview";
+  if (!state.dev && !NO_DEVICE_ROUTES.includes(r)) {
+    if (state.current && state.current.unmount) { try { state.current.unmount(); } catch (e) {} state.current = null; }
+    if (!state.devices.length) $("#view").innerHTML = '<div class="empty"><div class="empty-ic">📱</div>No devices yet.<br><a href="#/parentlink">Open Parent Link Management</a></div>';
+    return;
+  }
   state.route = r;
   closeMenus();
   $$("#nav a[data-r], #tabbar a[data-r]").forEach((a) => a.classList.toggle("on", a.dataset.r === r));
@@ -142,3 +162,8 @@ async function route() {
   }
 }
 window.addEventListener("hashchange", route);
+// "Open it from the archive" buttons (Chats / Links & text on an archived date).
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-archive-day]"); if (!b) return;
+  state.cache.set("archiveDay", b.dataset.archiveDay); location.hash = "#/archive";
+});

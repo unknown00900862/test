@@ -1,6 +1,6 @@
 import { sub, getDocs, query, orderBy } from "../fb.js";
-import { $, esc, h, avatar, fmtDateTime, timeAgo, loading, empty, errorBox } from "../util.js";
-import { openHistory } from "./calls.js";
+import { $, esc, h, avatar, avatarImg, contactPhotoSrc, fmtDateTime, timeAgo, loading, empty, errorBox, imageLightbox } from "../util.js";
+import { openHistory, profileCard } from "./calls.js";
 
 let S = null;
 
@@ -39,8 +39,8 @@ function render() {
   if (!list.length) { box.innerHTML = empty("👥", q ? "No contacts match." : "No contacts synced yet."); return; }
   const weekAgo = Date.now() - 7 * 86400000;
   box.innerHTML = list.slice(0, 500).map((c) =>
-    '<div class="row tap" data-id="' + esc(c.id) + '">' + avatar(c.displayName || "?", 38) +
-    '<div class="grow"><div class="t1">' + esc(c.displayName || "(no name)") +
+    '<div class="row tap' + (c.deleted ? " deleted" : "") + '" data-id="' + esc(c.id) + '">' + avatarImg(contactPhotoSrc(c), c.displayName || "?", 44) +
+    '<div class="grow"><div class="t1">' + esc(c.displayName || "(no name)") + (c.deleted ? ' <span class="del-badge">🚫 Deleted on phone</span>' : "") +
     (c.firstSeen && c.firstSeen > weekAgo ? ' <span class="badge ok">New</span>' : "") + "</div>" +
     '<div class="t2">' + esc((c.numbers || []).join(" · ")) + "</div></div>" +
     '<div class="r">' + (c.updatedAt ? "updated " + esc(timeAgo(c.updatedAt)) : "") + "</div></div>").join("") +
@@ -52,20 +52,21 @@ async function openContact(c, row) {
   if (!c) return;
   const old = row.nextElementSibling;
   if (old && old.classList.contains("ct-detail")) { old.remove(); return; }
-  const det = h('<div class="ct-detail" style="padding:6px 8px 14px 58px;border-bottom:1px solid var(--line)">' + loading() + "</div>");
+  const det = h('<div class="ct-detail" style="padding:10px 8px 14px 8px;border-bottom:1px solid var(--line)">' + loading() + "</div>");
   row.after(det);
   let hist = [];
   try {
     const snap = await getDocs(query(sub(S.ctx.dev, "contacts/" + c.id + "/nameHistory"), orderBy("changedAt")));
     hist = snap.docs.map((d) => d.data());
   } catch (e) {}
-  det.innerHTML =
+  det.innerHTML = profileCard(c, c.displayName, c.numbers || []) +
     '<dl class="kv"><dt>Numbers</dt><dd>' + ((c.numbers || []).map((n) => '<a href="tel:' + esc(n) + '">' + esc(n) + "</a>").join("<br>") || "—") + "</dd>" +
     "<dt>First seen</dt><dd>" + (c.firstSeen ? esc(fmtDateTime(c.firstSeen)) : "—") + "</dd>" +
     "<dt>Last change</dt><dd>" + (c.updatedAt ? esc(fmtDateTime(c.updatedAt)) : "—") + "</dd>" +
     "<dt>Name history</dt><dd>" + (hist.length > 1 ? hist.map((x) => esc(x.name) + ' <span class="muted small">' + esc(fmtDateTime(x.changedAt || 0)) + "</span>").join("<br>")
       : '<span class="muted">Never renamed</span>') + "</dd></dl>" +
     '<button class="small" data-hist style="margin-top:10px">📞 Full history: calls, app calls &amp; messages</button>';
+  const bp = det.querySelector("[data-bigpic]"); if (bp) bp.onclick = (e) => { e.stopPropagation(); imageLightbox(bp.dataset.bigpic, c.displayName || ""); };
   det.querySelector("[data-hist]").onclick = () => openHistory(S.ctx, { name: c.displayName, number: (c.numbers || [])[0] });
 }
 

@@ -13,7 +13,6 @@ const META = {
   pin_lockout:            { ic: "🔒", label: "PIN locked out", sev: "bad", cat: "pin" },
   pin_success:            { ic: "✅", label: "Correct PIN entered", sev: "ok", cat: "pin" },
   protected_screen:       { ic: "🛡️", label: "Protected screen opened", sev: "warn", cat: "tamper" },
-  tamper_photo:           { ic: "📸", label: "Tamper attempt — front-camera photo", sev: "bad", cat: "tamper" },
   accessibility_disabled: { ic: "⚠️", label: "Accessibility turned OFF", sev: "bad", cat: "access" },
   accessibility_enabled:  { ic: "♿", label: "Accessibility turned on", sev: "ok", cat: "access" },
   permission_revoked:     { ic: "⛔", label: "Permission revoked", sev: "bad", cat: "perm" },
@@ -25,22 +24,18 @@ const metaOf = (t) => META[t] || { ic: "•", label: t || "event", sev: "info", 
 const CATS = [["all", "All"], ["tamper", "Tamper"], ["pin", "PIN"], ["access", "Accessibility"], ["perm", "Permissions"], ["system", "System"]];
 
 export async function mount(view, ctx) {
-  S = { ctx, cat: "all", snapOnly: false, date: { k: "all" }, range: null, el: null };
+  S = { ctx, cat: "all", date: { k: "all" }, range: null, el: null };
   S.el = h('<div><div class="page-h"><h2>Security Monitoring</h2><span class="sp"></span>' +
     '<button class="small" id="secCsv">' + icon("download", 15) + ' CSV</button>' +
     '<button class="small ghost" id="secRefresh" title="Reload">' + icon("refresh", 16) + "</button></div>" +
     '<div class="card"><h3 style="margin:0 0 10px">Device security status</h3><div class="health" id="secStatus"></div></div>' +
     '<div class="card" style="margin-top:14px"><h3 style="margin:0 0 10px">Security events</h3>' +
     '<div class="chips" id="secCats">' + CATS.map(([k, l]) => '<span class="chip' + (k === "all" ? " on" : "") + '" data-cat="' + k + '">' + esc(l) + "</span>").join("") + "</div>" +
-    '<div class="filters"><div class="chips" id="secDates"></div>' +
-    '<span class="chip" id="secSnap">' + icon("camera", 14) + " With snapshot</span></div>" +
-    '<div id="secBody">' + loading("Loading…") + "</div></div>" +
-    '<div class="muted small" style="margin-top:10px">' + icon("camera", 13) +
-    " Camera snapshots would appear here only if the optional front-camera capture is turned on (it's off). Android always shows the green camera indicator when the camera is used — capture is never hidden.</div></div>");
+    '<div class="filters"><div class="chips" id="secDates"></div></div>' +
+    '<div id="secBody">' + loading("Loading…") + "</div></div></div>");
   view.innerHTML = ""; view.appendChild(S.el);
 
   $("#secCats", S.el).onclick = (e) => { const c = e.target.closest("[data-cat]"); if (!c) return; S.cat = c.dataset.cat; S.el.querySelectorAll("[data-cat]").forEach((x) => x.classList.toggle("on", x === c)); render(); };
-  $("#secSnap", S.el).onclick = (e) => { S.snapOnly = !S.snapOnly; e.currentTarget.classList.toggle("on", S.snapOnly); render(); };
   $("#secRefresh", S.el).onclick = async () => { [...S.ctx.cache.keys()].filter((k) => k.startsWith("secevents")).forEach((k) => S.ctx.cache.delete(k)); await load(); };
   $("#secCsv", S.el).onclick = exportCsv;
   dateFilter($("#secDates", S.el), S.date, async (r) => { S.range = r; await load(); });
@@ -92,13 +87,13 @@ async function load() {
 
 function filtered() {
   const all = S.ctx.cache.get("secevents:" + rangeKey(S.range)) || [];
-  return all.filter((e) => (S.cat === "all" || metaOf(e.type).cat === S.cat) && (!S.snapOnly || e.snapshotUrl));
+  return all.filter((e) => S.cat === "all" || metaOf(e.type).cat === S.cat);
 }
 
 function render() {
   const body = $("#secBody", S.el); if (!body) return;
   const list = filtered();
-  if (!list.length) { body.innerHTML = empty("🛡️", "No security events" + (S.cat !== "all" || S.range || S.snapOnly ? " match this filter." : " yet. They appear here when the phone is tampered with (wrong PIN, accessibility turned off, permission revoked, reboot).")); return; }
+  if (!list.length) { body.innerHTML = empty("🛡️", "No security events" + (S.cat !== "all" || S.range ? " match this filter." : " yet. They appear here when the phone is tampered with (wrong PIN, accessibility turned off, permission revoked, reboot).")); return; }
   let out = "", lastDay = "";
   for (const e of list) {
     const day = new Date(e.time || 0).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric", year: "numeric" });
@@ -106,11 +101,9 @@ function render() {
     const m = metaOf(e.type);
     out += '<div class="sec-row sev-' + m.sev + '"><div class="sec-ic">' + m.ic + "</div>" +
       '<div class="grow"><div class="t1">' + esc(m.label) +
-      (e.failCount ? ' <span class="badge">#' + esc(e.failCount) + "</span>" : "") +
-      (e.snapshotUrl ? ' <span class="badge ok">' + icon("camera", 12) + " snapshot</span>" : "") + "</div>" +
+      (e.failCount ? ' <span class="badge">#' + esc(e.failCount) + "</span>" : "") + "</div>" +
       '<div class="t2">' + esc(e.desc || "") + "</div></div>" +
-      '<div class="r muted small">' + esc(new Date(e.time || 0).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })) + "</div></div>" +
-      (e.snapshotUrl ? '<div class="sec-snap"><img src="' + esc(e.snapshotUrl) + '" loading="lazy"></div>' : "");
+      '<div class="r muted small">' + esc(new Date(e.time || 0).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })) + "</div></div>";
   }
   body.innerHTML = out + (list.length >= MAX ? '<div class="muted small" style="padding:10px">Showing the most recent ' + MAX + " — narrow with a date filter.</div>" : "");
 }

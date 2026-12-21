@@ -27,8 +27,22 @@ object MediaCloud {
     // that ceiling to guarantee the low-quality playback derivative can always be generated live.
     const val MAX_BYTES = 40L * 1024 * 1024
 
-    /** @return (public_id, secure_url) on success, or null on any failure. */
+    /** @return (public_id, secure_url) on success, or null on any failure.
+     *  v1.52: tries R2 first (no auto-deletion); if R2 fails, the stream is consumed
+     *  and we return null — callers already fall back to the Firestore chunk pipeline. */
     fun upload(context: Context, stream: InputStream, sizeBytes: Long, fileName: String): Pair<String, String>? {
+        val contentType = guessContentType(fileName)
+        if (sizeBytes in 1..MAX_BYTES) {
+            val r2 = R2Store.uploadStream(Config.deviceId(context), System.currentTimeMillis(), stream, sizeBytes, contentType)
+            if (r2 != null) return r2
+            // R2 consumed the stream — can't retry with Cloudinary on the same stream.
+            return null
+        }
+        // Over MAX_BYTES or unknown size: Cloudinary (supports larger files via its own CDN).
+        return uploadCloudinary(stream, sizeBytes, fileName)
+    }
+
+    private fun uploadCloudinary(stream: InputStream, sizeBytes: Long, fileName: String): Pair<String, String>? {
         val boundary = "----fs" + System.currentTimeMillis()
         return try {
             val conn = (URL(UPLOAD_URL).openConnection() as HttpURLConnection).apply {
@@ -37,7 +51,6 @@ object MediaCloud {
                 connectTimeout = 30_000
                 readTimeout = 120_000
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                // Stream the body instead of buffering it — a fixed length when we know the file size.
                 if (sizeBytes > 0) setFixedLengthStreamingMode(partOverhead(boundary, fileName) + sizeBytes)
                 else setChunkedStreamingMode(0)
             }
@@ -57,6 +70,20 @@ object MediaCloud {
             val id = json.optString("public_id", ""); val url = json.optString("secure_url", "")
             if (id.isEmpty() || url.isEmpty()) null else id to url
         } catch (e: Exception) { null }
+    }
+
+    private fun guessContentType(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "mp4" -> "video/mp4"
+            "m4a", "aac" -> "audio/mp4"
+            "ogg", "opus" -> "audio/ogg"
+            "3gp" -> "video/3gpp"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "amr" -> "audio/amr"
+            else -> "application/octet-stream"
+        }
     }
 
     private const val CRLF = "\r\n"

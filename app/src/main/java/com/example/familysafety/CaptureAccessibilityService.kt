@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -56,12 +57,16 @@ class CaptureAccessibilityService : AccessibilityService() {
         private const val DEFAULT_INTERVAL_MS = 30_000L
         // takeScreenshot() is rate-limited by the OS to about one per second.
         private const val MIN_GAP_MS = 1_000L
+        private const val TYPE_SHOT_GAP_MS = 1_500L   // one shot per ~1.5 s while typing
         // Faster default screenshot cadence while a chat / video / call is in the foreground.
         // The parent can override it from the dashboard (chatCaptureIntervalMs). The OS
         // screenshot cap (MIN_GAP_MS) is the hard floor — 1s is as fast as a shot can go.
         private const val DEFAULT_CHAT_INTERVAL_MS = 2_000L
         // Foreground categories that use the faster "chat" interval instead of the normal one.
-        private val FAST_CATEGORIES = setOf("chat", "call", "reel", "video", "social")
+        // v1.40: calls, videos and reels no longer use the 2-second cadence. A call screen barely
+        // changes, and a video shot every 2 s used thousands of Firestore writes an hour, which
+        // exhausted the free daily quota and stopped ALL uploads for the rest of the day.
+        private val FAST_CATEGORIES = setOf("chat", "social")
 
         // A tap whose label contains one of these is treated as a "delete" — it triggers
         // the deletion-evidence burst (5 before + the moment + 2 after, all ★ important).
@@ -98,7 +103,23 @@ class CaptureAccessibilityService : AccessibilityService() {
             "com.google.android.apps.messaging" to listOf("com.google.android.apps.messaging:id/conversation_title"),
             "com.samsung.android.messaging" to listOf("com.samsung.android.messaging:id/title")
         )
+        // Social/messaging + browsers — the only apps we capture typed text / on-screen text from
+        // (everything else is system/launcher/keyboard noise). Mirrors the dashboard's list.
+        private val TRACKED_PKGS = setOf(
+            "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "org.telegram.plus", "org.thoughtcrime.securesms",
+            "com.facebook.orca", "com.facebook.mlite", "com.facebook.katana", "com.facebook.lite", "jp.naver.line.android",
+            "com.viber.voip", "com.imo.android.imoim", "com.imo.android.imoimbeta", "com.instagram.android", "com.instagram.lite",
+            "com.snapchat.android", "com.discord", "com.bsb.hike", "com.google.android.apps.messaging", "com.samsung.android.messaging",
+            "com.android.mms", "com.twitter.android", "com.zhiliaoapp.musically", "com.ss.android.ugc.trill", "com.reddit.frontpage",
+            "com.pinterest", "com.linkedin.android", "com.google.android.youtube", "com.tumblr", "com.tinder", "com.skype.raider",
+            "com.microsoft.teams", "com.kakao.talk", "com.tencent.mm", "sg.bigo.live", "com.truecaller",
+            "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.brave.browser", "org.mozilla.firefox", "org.mozilla.focus",
+            "com.microsoft.emmx", "com.opera.browser", "com.opera.mini.native", "com.opera.gx", "com.sec.android.app.sbrowser",
+            "com.duckduckgo.mobile.android", "com.UCMobile.intl", "com.kiwibrowser.browser", "com.vivaldi.browser", "com.yandex.browser", "mark.via.gp"
+        )
     }
+
+    private fun isTracked(pkg: String?): Boolean = pkg != null && TRACKED_PKGS.contains(pkg)
 
     private val handler = Handler(Looper.getMainLooper())
     private val db by lazy { FirebaseFirestore.getInstance() }
@@ -117,6 +138,7 @@ class CaptureAccessibilityService : AccessibilityService() {
     // the accessibility tree — catches what the ~1/sec screenshot cap would miss.
     private var textCaptureEnabled = true
     private var lastShot = 0L
+    private var lastTypeShot = 0L   // throttles screenshots fired while the child is typing
     // Last time we scanned window content for chat text, to throttle the scan.
     private var lastContentScan = 0L
     // Category of the current foreground app, kept fresh so the periodic timer can pick the
@@ -205,6 +227,18 @@ class CaptureAccessibilityService : AccessibilityService() {
                 if (now - lastContentScan < CONTENT_SCAN_GAP_MS) return
                 lastContentScan = now
                 harvestVisibleText(pkg)
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                // The child is typing. Typing is not a "tap", so the click path never fires for it —
+                // capture a screenshot here (throttled) so what's being written is recorded even if it
+                // is sent-and-deleted or never sent. Only in tracked chat/social/browser apps, and only
+                // when capture-on-tap is on; still bounded by the OS ~1/sec cap in captureAndUpload.
+                if (!clickCaptureEnabled) return
+                if (isGame(pkg) || !isTracked(pkg)) return
+                val now = System.currentTimeMillis()
+                if (now - lastTypeShot < TYPE_SHOT_GAP_MS) return
+                lastTypeShot = now
+                captureAndUpload(instant = false)
             }
             else -> {}
         }
@@ -343,15 +377,28 @@ class CaptureAccessibilityService : AccessibilityService() {
         if (cat != "chat" && cat != "web" && cat != "social") return
         // Read the conversation/contact name for chats, so each message carries who it was with.
         currentConv = if (cat == "chat" || cat == "social") readConvTitle(root, pkg) ?: currentConv else null
-        val lines = ArrayList<String>()
-        try { collectTextLines(root, lines, 0) } catch (e: Exception) { }
-        for (line in lines) {
+        val width = try { resources.displayMetrics.widthPixels } catch (e: Exception) { 0 }
+        val lines = ArrayList<Pair<String, String?>>()
+        try { collectTextLines(root, lines, 0, width) } catch (e: Exception) { }
+        // An emoji picker / reaction bar (Instagram, WhatsApp) shows many single-emoji items at once.
+        // They are UI, not messages - when a pass has 4+ emoji-only lines, drop all of them.
+        val emojiOnly = lines.count { isEmojiOnly(it.first) }
+        if (emojiOnly >= 4) lines.removeAll { isEmojiOnly(it.first) }
+        for ((line, dir) in lines) {
             if (cat == "web") {
                 TextLogger.extractUrls(line).forEach { TextLogger.logLink(this, db, it, pkg, cat) }
             } else {
-                TextLogger.logMessage(this, db, line, pkg, cat, currentConv)
+                // Bubble alignment only means sent/received in a real chat; ignore it for reels/social.
+                TextLogger.logMessage(this, db, line, pkg, cat, currentConv, if (cat == "chat") dir else null)
             }
         }
+    }
+
+    /** True when the text has no letters or digits at all (only emoji / symbols), e.g. "😂", "🐸". */
+    private fun isEmojiOnly(t: String): Boolean {
+        val s = t.trim()
+        if (s.isEmpty() || s.length > 16) return false
+        return s.none { Character.isLetterOrDigit(it) }
     }
 
     /** Read the open chat's contact/group name from its header, by known per-app view id. */
@@ -369,17 +416,28 @@ class CaptureAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Collect non-editable leaf text lines (message bubbles, captions). Bounded in size. */
-    private fun collectTextLines(node: AccessibilityNodeInfo?, out: ArrayList<String>, depth: Int) {
+    /** Collect non-editable leaf text lines (message bubbles, captions) with a best-effort direction
+     *  from the bubble's horizontal position: right side = "out" (sent), left = "in" (received),
+     *  middle = unknown (null). Bounded in size. */
+    private fun collectTextLines(node: AccessibilityNodeInfo?, out: ArrayList<Pair<String, String?>>, depth: Int, width: Int) {
         if (node == null || depth > 40 || out.size > 120) return
         val n = node.childCount
         if (n == 0) {
             if (!node.isEditable) {
                 val t = node.text?.toString()?.trim()
-                if (!t.isNullOrEmpty() && t.length <= 1000) out.add(t)
+                if (!t.isNullOrEmpty() && t.length <= 1000) {
+                    var dir: String? = null
+                    if (width > 0) {
+                        try {
+                            val r = Rect(); node.getBoundsInScreen(r); val cx = (r.left + r.right) / 2
+                            if (cx > width * 0.58) dir = "out" else if (cx < width * 0.42) dir = "in"
+                        } catch (e: Exception) {}
+                    }
+                    out.add(Pair(t, dir))
+                }
             }
         } else {
-            for (i in 0 until n) collectTextLines(node.getChild(i), out, depth + 1)
+            for (i in 0 until n) collectTextLines(node.getChild(i), out, depth + 1, width)
         }
     }
 
@@ -422,17 +480,8 @@ class CaptureAccessibilityService : AccessibilityService() {
 
     /** Flag the n most recent screenshots important and tag them with the delete group. */
     private fun starRecentShots(n: Int, groupId: Long) {
-        db.collection("devices").document(Config.deviceId(this))
-            .collection("screens")
-            .orderBy("time", Query.Direction.DESCENDING)
-            .limit(n.toLong())
-            .get()
-            .addOnSuccessListener { snap ->
-                snap.documents.forEach { d ->
-                    d.reference.update(mapOf("important" to true, "deleteGroup" to groupId))
-                }
-            }
-            .addOnFailureListener { Log.w(TAG, "star-before query failed", it) }
+        // v1.50: recent shots may still be waiting in the per-minute bundle, or inside a stored bundle.
+        try { ShotBuffer.markRecent(this, db, n, groupId) } catch (e: Exception) { Log.w(TAG, "star-before failed", e) }
     }
 
     override fun onInterrupt() {}
@@ -603,6 +652,10 @@ class CaptureAccessibilityService : AccessibilityService() {
                 textCaptureEnabled = snap.getBoolean("captureText") ?: true
                 // Fast chat/video interval (ms). Defaults to DEFAULT_CHAT_INTERVAL_MS; the
                 // OS ~1/sec screenshot cap still applies as the hard floor.
+                // Daily automatic-screenshot cap set from the dashboard (0/absent = default).
+                ShotFilter.dailyCap = (snap.getLong("dailyShotCap") ?: 0L).toInt()
+                // Rolling per-interval cap (shots per 10 min); 0/absent = default.
+                ShotFilter.intervalCap = (snap.getLong("intervalShotCap") ?: 0L).toInt()
                 snap.getLong("chatCaptureIntervalMs")?.let {
                     chatIntervalMs = if (it > 0) it else DEFAULT_CHAT_INTERVAL_MS
                 }

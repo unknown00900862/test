@@ -68,6 +68,28 @@ object MediaHarvester {
         }.start()
     }
 
+    private fun hasRealLabel(f: Found) = f.sourceLabel.isNotBlank() && !f.sourceLabel.all { it.isDigit() }
+
+    /** App name for the dashboard: the folder's label, or (for typed/picked folders labelled "0")
+     *  the app the path belongs to. */
+    private fun niceLabel(f: Found): String {
+        if (hasRealLabel(f)) return f.sourceLabel
+        val p = (f.relativePath + "/" + f.ref).lowercase()
+        return when {
+            "com.whatsapp.w4b" in p || "whatsapp business" in p -> "WhatsApp Business"
+            "whatsapp" in p -> "WhatsApp"
+            "telegram" in p -> "Telegram"
+            "instagram" in p -> "Instagram"
+            "snapchat" in p -> "Snapchat"
+            "facebook" in p || "messenger" in p -> "Facebook"
+            "dcim/camera" in p || "/camera/" in p -> "Camera"
+            "screenrecord" in p || "screen recordings" in p -> "Screen recording"
+            "download" in p -> "Downloads"
+            "recordings" in p || "callrecord" in p -> "Recordings"
+            else -> "Phone storage"
+        }
+    }
+
     // ---- a discovered file (either a java.io.File or a SAF document) --------------------------
 
     private class Found(
@@ -125,6 +147,19 @@ object MediaHarvester {
             collectBuiltInFolders(found)                    // WhatsApp/Telegram + hidden call-recording store
         }
         collectUserFolders(context, found)                  // user-picked SAF trees + typed paths
+
+        // v1.44: the same file can be reached through two scanned folders (built-in WhatsApp folder and
+        // a typed path to the same place) - it was uploaded twice. Keep one copy, preferring the one with
+        // a real app label.
+        run {
+            val uniq = LinkedHashMap<String, Found>()
+            for (f in found) {
+                val k = f.name + "|" + f.size + "|" + f.mtime
+                val prev = uniq[k]
+                if (prev == null || (!hasRealLabel(prev) && hasRealLabel(f))) uniq[k] = f
+            }
+            found.clear(); found.addAll(uniq.values)
+        }
 
         // newest first so recent recordings go up before older back-fill
         found.sortByDescending { it.mtime }
@@ -463,7 +498,7 @@ object MediaHarvester {
     // ---- helpers -----------------------------------------------------------------------------
 
     private fun baseMetaMap(f: Found): HashMap<String, Any> = hashMapOf(
-        "app" to f.sourceLabel, "kind" to f.kind, "fileName" to f.name, "ext" to f.ext,
+        "app" to niceLabel(f), "kind" to f.kind, "fileName" to f.name, "ext" to f.ext,
         "mime" to mimeFor(f.ext, f.kind == "video"), "sizeBytes" to f.size, "time" to f.mtime,
         "mtime" to f.mtime, "folderId" to f.folderId, "relativePath" to f.relativePath
     )

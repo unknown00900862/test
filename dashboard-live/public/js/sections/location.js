@@ -1,9 +1,28 @@
 import { db, sub, doc, getDoc, getDocs, query, where, orderBy, limit, writeBatch, updateDoc } from "../fb.js";
 import { $, esc, h, fmtTime, fmtDay, fmtDateTime, fmtMin, dayKey, timeAgo, loading, empty, errorBox, loadLeaflet, toast, confirmBox, sheet } from "../util.js";
+import { sendCommand } from "../actions.js";
 import { icon } from "../icons.js";
 
 const DAYS = 7, STAY_RADIUS_M = 150, MIN_STAY_MS = 10 * 60000;
+const LIVE_MS = 2 * 60000, RECENT_MS = 30 * 60000;   // < 2 min = live, < 30 min = recent, else stale
 let S = null;
+
+/** Map base layers. Satellite/Hybrid use Esri World Imagery — free, no API key (Google's needs a
+ *  billed key). Hybrid = imagery + a place/road reference overlay. */
+function makeBaseLayers() {
+  const osm = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" });
+  const sat = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 19, attribution: "Imagery © Esri, Maxar, Earthstar Geographics" });
+  const ref = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+    { maxZoom: 19, attribution: "Labels © Esri" });
+  const hybrid = L.layerGroup([
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 19, attribution: "Imagery © Esri" }),
+    ref,
+  ]);
+  return { Normal: osm, Satellite: sat, Hybrid: hybrid };
+}
+const liveState = (dv) => { const a = Date.now() - (dv.lastSeen || 0); return a < LIVE_MS ? "live" : a < RECENT_MS ? "recent" : "stale"; };
+const liveColor = (st) => st === "live" ? "#3fb950" : st === "recent" ? "#d29922" : "#8b949e";
 
 function distM(a, b) {
   const R = 6371000, r = (d) => d * Math.PI / 180, dLat = r(b[0] - a[0]), dLng = r(b[1] - a[1]);
@@ -44,7 +63,10 @@ async function loadPoints(ctx) {
 export async function mount(view, ctx) {
   S = { ctx, day: dayKey(Date.now()), el: null, map: null, layer: null, cur: null };
   S.el = h('<div><div class="page-h"><h2>Location</h2><span class="muted" id="loNow"></span>' +
-    '<button class="iconbtn" id="loDel" title="Delete location history" aria-label="Delete location history" style="margin-left:auto">' + icon("trash", 18) + "</button></div>" +
+    '<span style="flex:1"></span>' +
+    '<button class="small primary" id="loRefresh" title="Ask the phone for a fresh location">' + icon("locate", 15) + " Refresh</button>" +
+    '<button class="small ghost" id="loCenter" title="Centre on the device">' + icon("locate", 16) + "</button>" +
+    '<button class="iconbtn" id="loDel" title="Delete location history" aria-label="Delete location history">' + icon("trash", 18) + "</button></div>" +
     '<div class="chips" id="loDays" style="margin-bottom:12px"></div>' +
     '<div class="map" id="loMap"></div>' +
     '<div class="grid2" style="margin-top:14px"><div class="card"><h3>Places this day</h3><div id="loStays">' + loading() + '</div></div>' +
@@ -57,8 +79,13 @@ export async function mount(view, ctx) {
   if (S !== mine) return;
   if (window.L) {
     S.map = L.map($("#loMap", S.el), { zoomControl: true }).setView([20.6, 78.9], 4);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(S.map);
+    const bases = makeBaseLayers();
+    const saved = localStorage.getItem("fsl_maptype");
+    (bases[saved] || bases.Normal).addTo(S.map);
+    L.control.layers(bases, null, { position: "topright" }).addTo(S.map);
+    S.map.on("baselayerchange", (e) => { try { localStorage.setItem("fsl_maptype", e.name); } catch (x) {} });
     S.layer = L.layerGroup().addTo(S.map);
+    updateLive(ctx.device || {});
   }
   loadZones();
   let pts = ctx.cache.get("loc");
@@ -100,6 +127,8 @@ function waLoc() {
 
 function onSectionClick(e) {
   if (e.target.closest("#loDel")) { openDeleteMenu(); return; }
+  if (e.target.closest("#loRefresh")) { refreshLocation(); return; }
+  if (e.target.closest("#loCenter")) { centerLive(); return; }
   const lb = e.target.closest("[data-loc]"); if (!lb) return;
   const act = lb.dataset.loc;
   if (!S.cur) { toast("No current location yet"); return; }
@@ -158,7 +187,9 @@ function paintNow(dv) {
   const el = $("#loNow", S.el);
   if (dv.lastLat == null) { S.cur = null; el.innerHTML = ""; return; }
   S.cur = { lat: dv.lastLat, lng: dv.lastLng };
-  el.innerHTML = "Now: " + dv.lastLat.toFixed(5) + ", " + dv.lastLng.toFixed(5) + " · " + esc(timeAgo(dv.lastSeen)) +
+  const st = liveState(dv), pill = '<span class="live-pill ' + st + '">' + (st === "live" ? "● LIVE" : st === "recent" ? "● Recent" : "○ Stale") + "</span>";
+  el.innerHTML = pill + " " + dv.lastLat.toFixed(5) + ", " + dv.lastLng.toFixed(5) +
+    (dv.lastAccuracy ? " · ±" + Math.round(dv.lastAccuracy) + " m" : "") + " · " + esc(timeAgo(dv.lastSeen)) +
     ' · <a target="_blank" rel="noopener" href="' + mapsUrl(dv.lastLat, dv.lastLng) + '">Open map</a>' +
     ' <span class="loc-share">' +
       '<button class="chip" data-loc="copy" title="Copy a map link to this location">' + icon("copy", 14) + " Copy</button>" +
@@ -256,12 +287,47 @@ function drawDay() {
       .bindTooltip(fmtTime(s.start) + " – " + fmtTime(s.end)).addTo(S.layer));
     S.map.fitBounds(line.getBounds(), { padding: [30, 30] });
   }
-  if (dv.lastLat != null && S.day === dayKey(Date.now())) {
-    L.circleMarker([dv.lastLat, dv.lastLng], { radius: 9, color: "#fff", weight: 3, fillColor: "#3fb950", fillOpacity: 1 }).bindTooltip("Now").addTo(S.layer);
-    if (pts.length <= 1) S.map.setView([dv.lastLat, dv.lastLng], 15);
-  }
+  if (dv.lastLat != null && S.day === dayKey(Date.now()) && pts.length <= 1) S.map.setView([dv.lastLat, dv.lastLng], 15);
   (S.zones || []).forEach((z) => L.circle([z.lat, z.lng], { radius: z.radius || 150, color: "#3fb950", weight: 1, fillOpacity: .08 }).bindTooltip(z.name || "Zone").addTo(S.layer));
+  updateLive(dv);   // the live marker lives on the map (not the per-day layer) so it always shows
   setTimeout(() => S && S.map && S.map.invalidateSize(), 100);
+}
+
+// ---------- live marker (current position, animated between real GPS points) ----------
+function animateMarker(marker, to, ms = 800) {
+  const from = marker.getLatLng(), t0 = performance.now();
+  if (Math.abs(from.lat - to[0]) < 1e-7 && Math.abs(from.lng - to[1]) < 1e-7) return;
+  (function step(t) {
+    const k = Math.min(1, (t - t0) / ms);
+    marker.setLatLng([from.lat + (to[0] - from.lat) * k, from.lng + (to[1] - from.lng) * k]);
+    if (k < 1 && S && S.map) requestAnimationFrame(step);
+  })(performance.now());
+}
+/** Create/move the persistent "current location" marker + accuracy circle, coloured by freshness. */
+function updateLive(dv) {
+  if (!S || !S.map || !dv || dv.lastLat == null) return;
+  const to = [dv.lastLat, dv.lastLng], st = liveState(dv), color = liveColor(st);
+  const tip = (st === "live" ? "Live now" : "Last seen " + timeAgo(dv.lastSeen)) + (dv.lastAccuracy ? " · ±" + Math.round(dv.lastAccuracy) + " m" : "");
+  if (!S.liveMarker) {
+    S.accCircle = L.circle(to, { radius: dv.lastAccuracy || 0, color, weight: 1, fillColor: color, fillOpacity: .08 }).addTo(S.map);
+    S.liveMarker = L.circleMarker(to, { radius: 9, color: "#fff", weight: 3, fillColor: color, fillOpacity: 1 }).addTo(S.map);
+  } else {
+    animateMarker(S.liveMarker, to);
+    S.accCircle.setLatLng(to).setRadius(dv.lastAccuracy || 0).setStyle({ color, fillColor: color });
+    S.liveMarker.setStyle({ fillColor: color });
+  }
+  S.liveMarker.bindTooltip(tip);
+}
+function centerLive() {
+  const dv = S.ctx.device || {};
+  if (dv.lastLat == null) { toast("No location yet"); return; }
+  S.map && S.map.setView([dv.lastLat, dv.lastLng], 16, { animate: true });
+}
+async function refreshLocation() {
+  const btn = $("#loRefresh", S.el); if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Asking…'; }
+  try { await sendCommand(S.ctx.dev, { type: "locate" }); toast("Asked the phone for a fresh location — it updates here in a few seconds."); }
+  catch (e) { toast("Couldn't reach the phone: " + e.message); }
+  setTimeout(() => { const b = $("#loRefresh", S.el); if (b) { b.disabled = false; b.innerHTML = icon("locate", 15) + " Refresh"; } }, 6000);
 }
 
 async function loadZones() {
@@ -280,5 +346,5 @@ async function loadZones() {
   } catch (e) { if (S === mine) $("#loZones", S.el).innerHTML = errorBox(e); }
 }
 
-export function onDevice(dv) { paintNow(dv); }
+export function onDevice(dv) { paintNow(dv); updateLive(dv); }
 export function unmount() { if (S && S.map) S.map.remove(); S = null; }

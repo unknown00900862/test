@@ -1,0 +1,14 @@
+name = "fs-shots"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Firebase web API key + Cloudinary cloud name are public (also in the dashboard). The Cloudinary
+# admin key/secret are set as Worker secrets: wrangler secret put CLD_KEY / CLD_SECRET.
+[vars]
+FB_API_KEY = "AIzaSyA3LczZSCPi-Kzpewa7lCVZfrp58_9OZNw"
+CLD_CLOUD = "isytujm2"
+
+[[r2_buckets]]
+binding = "SHOTS"
+bucket_name = "familysafety-shots"

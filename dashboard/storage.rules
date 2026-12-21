@@ -7,9 +7,22 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     match /devices/{device}/{allPaths=**} {
-      allow read, write: if request.auth != null;
+      // Parent Link child phones sign in anonymously; they must never reach FamilySafety media.
+      allow read, write: if request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
-    // Deny anything outside devices/ by default.
+
+    // Parent Link opt-in vault cloud sync. Least-privilege: the paired child (whose anonymous
+    // uid is the {childUid} path segment) may upload and overwrite ONLY its own files; the
+    // parent (whose uid is the {familyId} segment, i.e. request.auth.uid == familyId) may read
+    // and delete. No listing of other families. Content is authorized by the child choosing to
+    // enable cloud sync; metadata/authorization is enforced in Firestore (vaultCloud).
+    match /vault/{familyId}/{childUid}/{allPaths=**} {
+      allow write: if request.auth != null && request.auth.uid == childUid;
+      allow read, delete: if request.auth != null && request.auth.uid == familyId;
+    }
+
+    // Deny anything outside the paths above by default.
     match /{allPaths=**} {
       allow read, write: if false;
     }

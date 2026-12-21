@@ -6,7 +6,7 @@ import {
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache,
   collection, doc, getDoc, getDocs, query, where, orderBy, limit, startAfter, onSnapshot,
-  getCountFromServer, setDoc, updateDoc, deleteDoc, writeBatch, increment, deleteField,
+  getCountFromServer, getAggregateFromServer, count, sum, average, setDoc, updateDoc, deleteDoc, writeBatch, increment, deleteField,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const app = initializeApp({
@@ -19,6 +19,15 @@ const app = initializeApp({
 });
 
 export const auth = getAuth(app);
+
+// Cloud Storage (Parent Link opt-in vault sync). Loaded lazily by the Parent Link module.
+let _storageMod = null;
+export async function storageRef(path) {
+  if (!_storageMod) _storageMod = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js");
+  return _storageMod.ref(_storageMod.getStorage(app), path);
+}
+export async function storageUrl(path) { return (await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js")).getDownloadURL(await storageRef(path)); }
+export async function storageDelete(path) { const m = await import("https://www.gstatic.com/firebasejs/10.14.1/firebase-storage.js"); return m.deleteObject(await storageRef(path)); }
 
 // Local IndexedDB cache: repeat visits and re-attached listeners are served largely from the
 // browser, which keeps us far below the free daily read quota.
@@ -33,7 +42,7 @@ export const db = _db;
 export {
   onAuthStateChanged, signInWithEmailAndPassword, signOut,
   collection, doc, getDoc, getDocs, query, where, orderBy, limit, startAfter, onSnapshot,
-  getCountFromServer, setDoc, updateDoc, deleteDoc, writeBatch, increment, deleteField,
+  getCountFromServer, getAggregateFromServer, count, sum, average, setDoc, updateDoc, deleteDoc, writeBatch, increment, deleteField,
 };
 
 /** devices/{dev}/{name} collection reference */

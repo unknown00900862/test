@@ -104,11 +104,11 @@ object TextLogger {
      * part of the node text and are stored verbatim. [conv] = the conversation/contact the chat
      * screen was showing, so the dashboard can say who it was with.
      */
-    fun logMessage(context: Context, db: FirebaseFirestore, body: String?, pkg: String?, category: String, conv: String? = null) {
+    fun logMessage(context: Context, db: FirebaseFirestore, body: String?, pkg: String?, category: String, conv: String? = null, dir: String? = null) {
         val b = body?.trim() ?: return
         if (b.length < 1 || b.length > 1000) return
         if (seenBefore("M|$pkg|$b")) return
-        write(context, db, "message", text = b, url = null, pkg = pkg, category = category, conv = conv)
+        write(context, db, "message", text = b, url = null, pkg = pkg, category = category, conv = conv, dir = dir)
         // A link shared inside a chat message is also logged as a link so it lands in the
         // links view with a proper URL.
         extractUrls(b).forEach { logLink(context, db, it, pkg, category, conv) }
@@ -122,7 +122,8 @@ object TextLogger {
         url: String?,
         pkg: String?,
         category: String,
-        conv: String? = null
+        conv: String? = null,
+        dir: String? = null
     ) {
         if (FirebaseAuth.getInstance().currentUser == null) return
         val now = System.currentTimeMillis()
@@ -136,34 +137,17 @@ object TextLogger {
         val dayLabel = SimpleDateFormat("EEE, MMM d yyyy", Locale.US).format(Date(now))
         val timeLabel = SimpleDateFormat("h:mm:ss a", Locale.US).format(Date(now))
 
-        val deviceRef = db.collection("devices").document(Config.deviceId(context))
-        val doc = hashMapOf<String, Any>(
-            "time" to now,
-            "name" to timeLabel,
-            "type" to type,
-            "text" to text,
-            "hourStart" to hourStart,
-            "hourLabel" to hourLabel,
-            "day" to day,
-            "dayLabel" to dayLabel,
-            "category" to category
-        )
-        if (!url.isNullOrEmpty()) doc["url"] = url
-        if (!pkg.isNullOrEmpty()) doc["pkg"] = pkg
-        if (!conv.isNullOrEmpty()) doc["conv"] = conv
-
-        deviceRef.collection("events").add(doc)
-        deviceRef.collection("hours").document(hourStart.toString()).set(
-            hashMapOf(
-                "hourStart" to hourStart,
-                "hourEnd" to hourStart + 3_600_000L,
-                "hourLabel" to hourLabel,
-                "day" to day,
-                "dayLabel" to dayLabel,
-                "lastTime" to now,
-                "eventCount" to FieldValue.increment(1)
-            ),
-            SetOptions.merge()
-        )
+        // v1.41: bundled - one eventBatches doc per minute instead of one doc per capture.
+        val item = org.json.JSONObject()
+        item.put("t", now)
+        item.put("type", type)
+        item.put("text", text)
+        item.put("category", category)
+        if (!url.isNullOrEmpty()) item.put("url", url)
+        if (!pkg.isNullOrEmpty()) item.put("pkg", pkg)
+        if (!conv.isNullOrEmpty()) item.put("conv", conv)
+        if (!dir.isNullOrEmpty()) item.put("dir", dir)
+        EventBuffer.add(context, item)
+        HourIndex.bumpEvent(context, hourStart, now)
     }
 }

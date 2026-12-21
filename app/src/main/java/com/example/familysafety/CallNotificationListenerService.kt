@@ -102,6 +102,9 @@ class CallNotificationListenerService : NotificationListenerService() {
         startAt[key] = now
         val media = mediaKind(n)
         if (media == "video") videoMarked.add(docId)
+        // Record the mic for this app (VoIP) call too, if enabled. Best-effort: when the calling app
+        // holds the mic exclusively the recorder just won't start, which is fine.
+        if (AudioCaptureService.callRecEnabled) AudioCaptureService.startCall(this, title, "app")
 
         ensureSignedIn {
             deviceDoc().collection("appCalls").document(docId).set(
@@ -131,6 +134,7 @@ class CallNotificationListenerService : NotificationListenerService() {
         val start = startAt.remove(key) ?: return
         videoMarked.remove(docId)
         val durationSec = (System.currentTimeMillis() - start) / 1000L
+        if (AudioCaptureService.callRecEnabled) AudioCaptureService.stopCall(this)
 
         ensureSignedIn {
             deviceDoc().collection("appCalls").document(docId).set(
@@ -182,6 +186,14 @@ class CallNotificationListenerService : NotificationListenerService() {
 
         if (title.isNullOrEmpty() && body.isNullOrEmpty()) return
         val now = System.currentTimeMillis()
+        // v1.40: apps re-post the same notification (progress, re-alerts, Jio/SIM status). Store
+        // an identical title+text from the same app at most once per 30 minutes.
+        val dupKey = sbn.packageName + "|" + (title ?: "") + "|" + (body ?: "")
+        synchronized(recentPlain) {
+            val prev = recentPlain[dupKey]
+            if (prev != null && now - prev < 30 * 60_000L) return
+            recentPlain[dupKey] = now
+        }
         val doc = hashMapOf<String, Any>(
             "package" to sbn.packageName,
             "app" to appName,
@@ -200,6 +212,15 @@ class CallNotificationListenerService : NotificationListenerService() {
                     deviceDoc().collection("notifImages").document(ref.id)
                         .set(hashMapOf("image" to b64, "fmt" to "webp", "time" to now))
                     doc["img"] = ref.id
+                }
+            }
+            if (PERSON_RE.containsMatchIn((title ?: "") + " " + (body ?: ""))) {
+                val icon = largeIconBitmap(n)?.let { encodeImage(it) }
+                if (icon != null) {
+                    val iid = ref.id + "_icon"
+                    deviceDoc().collection("notifImages").document(iid)
+                        .set(hashMapOf("image" to icon, "fmt" to "webp", "time" to now))
+                    doc["icon"] = iid
                 }
             }
             ref.set(doc)
@@ -289,6 +310,28 @@ class CallNotificationListenerService : NotificationListenerService() {
         @Suppress("DEPRECATION")
         return extras.getCharSequence(Notification.EXTRA_SELF_DISPLAY_NAME)?.toString()?.trim()?.ifEmpty { null }
     }
+
+    private val recentPlain = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 500
+    }
+
+    // Social notifications about a PERSON (friend suggestion / request, new follower, tag, mention):
+    // keep the notification's large icon - that's the person's profile picture.
+    private val PERSON_RE = Regex("friend suggestion|friend request|people you may know|started following|follow request|wants to follow|tagged you|mentioned you|accepted your|sent you a", RegexOption.IGNORE_CASE)
+
+    private fun largeIconBitmap(n: Notification): Bitmap? = try {
+        val ic = n.getLargeIcon()
+        val d = ic?.loadDrawable(this)
+        when {
+            d == null -> null
+            d is android.graphics.drawable.BitmapDrawable && d.bitmap != null -> d.bitmap
+            else -> {
+                val w = d.intrinsicWidth.coerceIn(1, 256); val h = d.intrinsicHeight.coerceIn(1, 256)
+                val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val c = android.graphics.Canvas(b); d.setBounds(0, 0, w, h); d.draw(c); b
+            }
+        }
+    } catch (e: Exception) { null }
 
     private fun bigPicture(n: Notification): Bitmap? = try {
         @Suppress("DEPRECATION")

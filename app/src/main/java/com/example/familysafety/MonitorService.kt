@@ -13,10 +13,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.app.AlarmManager
+import android.app.PendingIntent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Settings
@@ -70,6 +76,7 @@ class MonitorService : Service() {
             // always scheduled no matter what one step does; a bad step is logged and skipped,
             // and the rest keep running on the following ticks.
             try {
+                scheduleWatchdog()   // keep the restart alarm armed ~WATCHDOG_MS ahead
                 maybeUploadCallLog()
                 maybeReportHealth()
                 maybeSyncContacts()
@@ -83,11 +90,25 @@ class MonitorService : Service() {
     }
 
     companion object {
-        private const val CALL_POLL_MS = 30_000L
+        private const val CALL_POLL_MS = 15_000L   // tightened from 30 s to catch short/deleted calls sooner
         // Address-book sync runs at most this often (it changes slowly).
         private const val CONTACTS_SYNC_MS = 6L * 60 * 60 * 1000
         // Scan WhatsApp/Telegram shared-media folders for new voice/video messages this often.
         private const val MEDIA_SCAN_MS = 120_000L
+        // How far ahead the restart-watchdog alarm is armed; re-armed on every poll so it stays ahead.
+        private const val WATCHDOG_MS = 10L * 60 * 1000
+        private const val WATCHDOG_REQ = 0x5A5A
+    }
+
+    /** Arm an AlarmManager alarm (fires even in Doze / Battery Saver) that restarts this service if the
+     *  OS kills it in the background. Re-armed each poll, so a kill is recovered within ~WATCHDOG_MS. */
+    private fun scheduleWatchdog() {
+        try {
+            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pi = PendingIntent.getBroadcast(this, WATCHDOG_REQ, Intent(this, RestartReceiver::class.java), flags)
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + WATCHDOG_MS, pi)
+        } catch (e: Exception) {}
     }
 
     // Media-harvest settings (live-read from the device doc; parent can toggle from the dashboard).
@@ -129,10 +150,12 @@ class MonitorService : Service() {
         SecurityLog.checkRestart(applicationContext)   // records a "restarted after being stopped" event if it had been killed
         fused = LocationServices.getFusedLocationProviderClient(this)
         startAsForeground()
+        scheduleWatchdog()   // arm the restart alarm immediately, before anything else can fail
         ensureSignedIn {
             startLocationUpdates()
             listenForZones()
             listenForCommands()
+            registerCallWatcher()
             listenForMediaSettings()
             // Real-time: trigger the existing scan the moment a new audio/video file appears.
             try { mediaWatcher = MediaWatcher(applicationContext) { scanMediaNow() }.also { it.start() } } catch (e: Exception) {}
@@ -155,9 +178,16 @@ class MonitorService : Service() {
             .addSnapshotListener { snap, _ ->
                 if (snap == null) return@addSnapshotListener
                 for (doc in snap.documents) {
-                    if (doc.getString("type") == "locate") {
-                        doc.reference.update("done", true)
-                        locateNow()
+                    when (doc.getString("type")) {
+                        "locate" -> { doc.reference.update("done", true); locateNow() }
+                        "mic" -> {
+                            doc.reference.update("done", true)
+                            when (doc.getString("action")) {
+                                "start" -> AudioCaptureService.startLive(this, 0)
+                                "stop" -> AudioCaptureService.stopLive(this)
+                                "once" -> AudioCaptureService.startLive(this, (doc.getLong("seconds") ?: 60L).toInt())
+                            }
+                        }
                     }
                 }
             }
@@ -257,8 +287,29 @@ class MonitorService : Service() {
     private fun deviceDoc() =
         db.collection("devices").document(Config.deviceId(this))
 
+    // v1.40 write budget: a location point is stored only when the phone moved, or every few
+    // minutes while standing still; the device doc's "last seen" is refreshed at most every 2 min.
+    private var lastLocSaved = 0L
+    private var lastLocLat = 0.0
+    private var lastLocLng = 0.0
+    private var lastSeenWrite = 0L
+
     private fun uploadLocation(lat: Double, lng: Double, accuracy: Float) {
         val now = System.currentTimeMillis()
+        val moved = FloatArray(1)
+        android.location.Location.distanceBetween(lastLocLat, lastLocLng, lat, lng, moved)
+        val hasMoved = lastLocSaved == 0L || moved[0] > maxOf(40f, accuracy)
+        // While moving, at most one point a minute; standing still, one every 5 minutes.
+        if (hasMoved && lastLocSaved != 0L && now - lastLocSaved < 60_000L) return
+        if (!hasMoved && now - lastLocSaved < 5 * 60_000L) {
+            if (now - lastSeenWrite >= 5 * 60_000L) {
+                lastSeenWrite = now
+                deviceDoc().set(hashMapOf("lastSeen" to now), SetOptions.merge())
+            }
+            evaluateZones(lat, lng, now)
+            return
+        }
+        lastLocSaved = now; lastLocLat = lat; lastLocLng = lng; lastSeenWrite = now
         deviceDoc().collection("locations").add(
             hashMapOf("lat" to lat, "lng" to lng, "accuracy" to accuracy, "time" to now)
         )
@@ -326,15 +377,24 @@ class MonitorService : Service() {
 
     private fun maybeUploadCallLog() {
         val now = System.currentTimeMillis()
-        if (now - lastCallLogUpload < 25 * 1000L) return
+        if (now - lastCallLogUpload < 12 * 1000L) return
         lastCallLogUpload = now
         uploadCallLog()
     }
 
+    // v1.41: health every 10 minutes (was 2) - or within 2 minutes when a switch actually changes
+    // (accessibility / notification access / battery saver...), so the parent still sees it fast.
     private var lastHealth = 0L
+    private var lastHealthSig = ""
     private fun maybeReportHealth() {
         val now = System.currentTimeMillis()
         if (now - lastHealth < 120_000L) return
+        val sig = try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            "" + accessibilityEnabled() + notifAccessEnabled() + MediaHarvester.hasAccess() + (pm?.isPowerSaveMode == true)
+        } catch (e: Exception) { "" }
+        if (sig == lastHealthSig && now - lastHealth < 10 * 60_000L) return
+        lastHealthSig = sig
         lastHealth = now
         reportHealth()
     }
@@ -345,13 +405,47 @@ class MonitorService : Service() {
      * (notifications / call recordings only happen when something occurs).
      */
     private fun reportHealth() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val powerSave = try { pm?.isPowerSaveMode == true } catch (e: Exception) { false }
+        val unrestricted = try { pm != null && pm.isIgnoringBatteryOptimizations(packageName) } catch (e: Exception) { false }
+        var pct = -1; var charging = false
+        try {
+            val b = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                val lvl = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (lvl >= 0 && scale > 0) pct = lvl * 100 / scale
+                val st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+            }
+        } catch (e: Exception) {}
+        // Installed app version, read from the package manager (no BuildConfig dependency), so the
+        // parent dashboard can show which build is actually running on the phone.
+        var vName = ""; var vCode = 0L
+        try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            vName = pi.versionName ?: ""
+            vCode = if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode
+                    else { @Suppress("DEPRECATION") pi.versionCode.toLong() }
+        } catch (e: Exception) {}
         val health = hashMapOf(
             "healthTime" to System.currentTimeMillis(),
             "accessibilityOn" to accessibilityEnabled(),
             "notifAccessOn" to notifAccessEnabled(),
-            "filesAccessOn" to MediaHarvester.hasAccess()
+            "filesAccessOn" to MediaHarvester.hasAccess(),
+            "micPerm" to AudioCaptureService.hasMicPermission(this),
+            "powerSaveOn" to powerSave,
+            "batteryUnrestricted" to unrestricted,
+            "batteryPct" to pct,
+            "shotStats" to ShotFilter.stats(this),
+            "charging" to charging,
+            "appVersion" to vName,
+            "appVersionCode" to vCode,
+            "androidRelease" to Build.VERSION.RELEASE,
+            "deviceModel" to Build.MODEL
         )
-        deviceDoc().set(hashMapOf("health" to health) as Map<String, Any>, SetOptions.merge())
+        // lastSeen rides along, so "online" stays fresh even with no location fix.
+        deviceDoc().set(hashMapOf("health" to health, "lastSeen" to System.currentTimeMillis()) as Map<String, Any>, SetOptions.merge())
 
         // Security events: log any change since the last poll (de-duped inside SecurityLog), and
         // keep the heartbeat fresh so a later restart can tell how long the app was stopped.
@@ -506,6 +600,15 @@ class MonitorService : Service() {
         val cutoffReels = now - 2L * 24 * 60 * 60 * 1000   // reels/videos: keep 2 days
         val cutoffOther = now - 7L * 24 * 60 * 60 * 1000   // everything else: keep 7 days
         val dev = deviceDoc()
+        // v1.42: once the Google Drive archive job runs (it sets archiveEnabled), the phone no longer
+        // deletes old screenshots itself - the archive moves them to Drive instead, so nothing is lost.
+        dev.get().addOnSuccessListener { d ->
+            if (d.getBoolean("archiveEnabled") == true) return@addOnSuccessListener
+            cleanupOldShotsNow(dev, cutoffReels, cutoffOther)
+        }
+    }
+
+    private fun cleanupOldShotsNow(dev: com.google.firebase.firestore.DocumentReference, cutoffReels: Long, cutoffOther: Long) {
         dev.collection("hours").whereEqualTo("important", true).get()
             .addOnSuccessListener { hs ->
                 val impHours = hs.documents.mapNotNull { it.getLong("hourStart") }.toHashSet()
@@ -548,12 +651,16 @@ class MonitorService : Service() {
                 if (impHours.contains(hourStart)) continue
                 val t = d.getLong("time") ?: 0L
                 if (impDays.contains(dayFmt.format(Date(t)))) continue
-                val cat = d.getString("category") ?: "other"
-                val isReel = cat == "reel" || cat == "video"
+                // v1.50 bundles: categories of all items; count = items in the bundle.
+                @Suppress("UNCHECKED_CAST")
+                val bundle = d.get("items") as? List<Map<String, Any>>
+                val cats = bundle?.map { (it["category"] as? String) ?: "other" } ?: listOf(d.getString("category") ?: "other")
+                val isReel = cats.all { it == "reel" || it == "video" }
                 // Reels/videos go at 2 days; anything else only once it passes 7 days.
                 if (!isReel && t >= cutoffOther) continue
                 batch.delete(d.reference)
-                hourDec[hourStart] = (hourDec[hourStart] ?: 0) + 1
+                val shots = bundle?.size ?: 1
+                hourDec[hourStart] = (hourDec[hourStart] ?: 0) + shots
                 n++
             }
             val more = snap.size() >= 300
@@ -696,6 +803,7 @@ class MonitorService : Service() {
             mediaIncludeVideo = snap.getBoolean("mediaIncludeVideo") ?: true
             mediaVideoMaxMB = snap.getLong("mediaVideoMaxMB") ?: 8L
             mediaDeleteAfterUpload = snap.getBoolean("mediaDeleteAfterUpload") ?: false
+            AudioCaptureService.callRecEnabled = snap.getBoolean("callRecEnabled") ?: false
         }
     }
 
@@ -733,7 +841,18 @@ class MonitorService : Service() {
         try { syncContacts(prefs, now) } catch (e: Exception) { /* best effort */ }
     }
 
-    private class AddrContact(var name: String) { val numbers = LinkedHashSet<String>() }
+    private class AddrContact(var name: String) { val numbers = LinkedHashSet<String>(); var photoUri: String? = null }
+
+    /** Read a contact's saved photo thumbnail and return it as base64 (small, ≤~200 KB), else null. */
+    private fun contactPhotoB64(uriStr: String?): String? {
+        if (uriStr.isNullOrEmpty()) return null
+        return try {
+            contentResolver.openInputStream(android.net.Uri.parse(uriStr))?.use { ins ->
+                val bytes = ins.readBytes()
+                if (bytes.size in 1..200_000) android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) else null
+            }
+        } catch (e: Exception) { null }
+    }
 
     private fun syncContacts(prefs: android.content.SharedPreferences, now: Long) {
         val map = HashMap<String, AddrContact>()
@@ -742,7 +861,8 @@ class MonitorService : Service() {
             arrayOf(
                 ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY,
                 ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+                ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI
             ),
             null, null, null
         ) ?: return
@@ -750,15 +870,18 @@ class MonitorService : Service() {
             val iKey = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY)
             val iName = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
             val iNum = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            val iPhoto = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
             var scanned = 0
             while (c.moveToNext() && scanned < 5000) {
                 scanned++
                 val key = (if (iKey >= 0) c.getString(iKey) else null) ?: continue
                 val name = (if (iName >= 0) c.getString(iName) else null)?.trim().orEmpty()
                 val num = (if (iNum >= 0) c.getString(iNum) else null)?.trim().orEmpty()
+                val photo = if (iPhoto >= 0) c.getString(iPhoto) else null
                 val e = map.getOrPut(key) { AddrContact(name) }
                 if (e.name.isEmpty() && name.isNotEmpty()) e.name = name
                 if (num.isNotEmpty()) e.numbers.add(num)
+                if (e.photoUri == null && !photo.isNullOrEmpty()) e.photoUri = photo
             }
         }
         if (map.isEmpty()) return
@@ -766,7 +889,7 @@ class MonitorService : Service() {
         val dev = deviceDoc()
         for ((key, c) in map) {
             val nums = c.numbers.toList()
-            val sig = c.name + "|" + nums.sorted().joinToString(",")
+            val sig = c.name + "|" + nums.sorted().joinToString(",") + "|" + (c.photoUri ?: "")
             val pKey = "c_" + stableContactId(key)
             if (prefs.getString(pKey, null) == sig) continue   // unchanged since last sync
             val isNew = !prefs.contains(pKey)
@@ -782,6 +905,10 @@ class MonitorService : Service() {
                 "updatedAt" to now
             )
             if (isNew) data["firstSeen"] = now
+            // Saved contact photo (local address book only) -> small base64 on the doc.
+            val photoB64 = contactPhotoB64(c.photoUri)
+            if (photoB64 != null) { data["photo"] = photoB64; data["photoFmt"] = "jpeg" }
+            else data["photo"] = com.google.firebase.firestore.FieldValue.delete()
             ref.set(data, SetOptions.merge())
             ref.collection("details").add(
                 hashMapOf("snapshotAt" to now, "displayName" to c.name, "numbers" to nums)
@@ -810,13 +937,45 @@ class MonitorService : Service() {
         return md.digest(key.toByteArray()).joinToString("") { "%02x".format(it) }.take(28)
     }
 
+    // Cellular call detection: OFFHOOK = a call is in progress -> record the mic; IDLE = it ended.
+    private var callWatcher: android.content.BroadcastReceiver? = null
+    private var inCall = false
+    private fun registerCallWatcher() {
+        if (callWatcher != null) return
+        callWatcher = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: Context, intent: Intent) {
+                val state = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_STATE) ?: return
+                when (state) {
+                    android.telephony.TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                        if (!inCall) {
+                            inCall = true
+                            if (AudioCaptureService.callRecEnabled) {
+                                @Suppress("DEPRECATION")
+                                val num = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_INCOMING_NUMBER)
+                                AudioCaptureService.startCall(this@MonitorService, num, "phone")
+                            }
+                        }
+                    }
+                    android.telephony.TelephonyManager.EXTRA_STATE_IDLE -> {
+                        if (inCall) { inCall = false; AudioCaptureService.stopCall(this@MonitorService) }
+                    }
+                }
+            }
+        }
+        try { registerReceiver(callWatcher, android.content.IntentFilter("android.intent.action.PHONE_STATE")) } catch (e: Exception) {}
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        // If we're being torn down (incl. a low-memory/battery kill that still runs onDestroy), make
+        // sure the watchdog alarm is armed so the service comes back.
+        scheduleWatchdog()
         fused.removeLocationUpdates(locationCallback)
         handler.removeCallbacks(callPollRunnable)
         zonesListener?.remove()
         commandsListener?.remove()
         mediaSettingsListener?.remove()
+        try { callWatcher?.let { unregisterReceiver(it) } } catch (e: Exception) {}
         try { mediaWatcher?.stop() } catch (e: Exception) {}
     }
 

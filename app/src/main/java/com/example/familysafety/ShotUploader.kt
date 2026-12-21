@@ -45,6 +45,15 @@ object ShotUploader {
     ) {
         if (FirebaseAuth.getInstance().currentUser == null) return
 
+        // v1.40 write-budget guard: drop shots that add nothing (same screen as the last one,
+        // a blank/black screen, the home launcher) and cap automatic shots per day, so one long
+        // call or video can't use up the project's free 20,000-writes-a-day Firestore quota.
+        // Manual "Capture now" (instant) and deletion-evidence shots (important) always go through.
+        if (!instant && !important) {
+            val verdict = ShotFilter.check(context, bitmap, pkg)
+            if (verdict != null) { ShotFilter.noteSkipped(context, verdict); return }
+        }
+
         @Suppress("DEPRECATION")
         val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
             Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
@@ -82,7 +91,9 @@ object ShotUploader {
         Thread {
             var cldId = ""
             var cldUrl = ""
-            try {
+            // v1.51: Cloudflare R2 first; Cloudinary only if R2 can't be reached.
+            R2Store.upload(Config.deviceId(context), now, bytes)?.let { cldId = it.first; cldUrl = it.second }
+            if (cldId.isEmpty()) try {
                 val dataUri = "data:image/webp;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
                 val body = "upload_preset=" + URLEncoder.encode(CLD_PRESET, "UTF-8") +
                     "&file=" + URLEncoder.encode(dataUri, "UTF-8")
@@ -104,6 +115,18 @@ object ShotUploader {
                     cldUrl = json.optString("secure_url", "")
                 }
             } catch (e: Exception) { /* Cloudinary unreachable - fall back below */ }
+
+            // v1.50: an ordinary automatic shot that reached R2/Cloudinary goes into the per-minute
+            // bundle (1 write a minute however many shots). Capture-now, evidence shots and the
+            // no-Cloudinary fallback keep their own doc below.
+            if (cldId.isNotEmpty() && !instant && !important && deleteGroup == null) {
+                try {
+                    ShotBuffer.add(context, now, hourStart, cldId, cldUrl, pkg, category, name)
+                    HourIndex.bumpShot(context, hourStart, now)
+                    ShotFilter.noteUploaded(context)
+                } catch (e: Exception) {}
+                return@Thread
+            }
 
             try {
                 val doc = hashMapOf<String, Any>(
@@ -135,18 +158,9 @@ object ShotUploader {
                 if (!pkg.isNullOrEmpty()) doc["pkg"] = pkg
                 shotRef.set(doc)
 
-                deviceRef.collection("hours").document(hourStart.toString()).set(
-                    hashMapOf(
-                        "hourStart" to hourStart,
-                        "hourEnd" to hourStart + 3_600_000L,
-                        "hourLabel" to hourLabel,
-                        "day" to day,
-                        "dayLabel" to dayLabel,
-                        "lastTime" to now,
-                        "count" to FieldValue.increment(1)
-                    ),
-                    SetOptions.merge()
-                )
+                // Hour folder count: batched (one write per hour per minute) instead of one per shot.
+                HourIndex.bumpShot(context, hourStart, now)
+                ShotFilter.noteUploaded(context)
             } catch (e: Exception) { /* Firestore write failed - nothing more we can do for this shot */ }
         }.start()
     }
