@@ -1,4 +1,5 @@
 import { sub, getDocs, query, where, orderBy, limit, startAfter, getCountFromServer } from "../fb.js";
+import { countShotsRange, shotsRange } from "../shotstore.js";
 import { $, esc, h, fmtTime, fmtTimeSec, fmtDay, fmtDateTime, fmtDur, fmtMin, dayKey, startOfDay, appEmoji, avatar, thumbSrc, fullSrc,
   notifConv, isNotifNoise, isOutgoing, CHAT_PKGS, APP_NAMES, numKey, loading, errorBox, toast, b64ToBytes } from "../util.js";
 import { loadContacts } from "./contacts.js";
@@ -44,7 +45,7 @@ function range() { return S.from && S.to && S.to > S.from ? { from: S.from, to: 
 const parts = () => new Set([...S.el.querySelectorAll("[data-p]:checked")].map((x) => x.dataset.p));
 
 async function countRange(coll, r) {
-  try { return (await getCountFromServer(query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to)))).data().count; } catch (e) { return 0; }
+  try { if (coll === "screens") return await countShotsRange(S.ctx.dev, r.from, r.to); return (await getCountFromServer(query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to)))).data().count; } catch (e) { return 0; }
 }
 async function estimate() {
   const r = range(), el = $("#rpEst", S.el); if (!r) { el.textContent = ""; return; }
@@ -54,6 +55,7 @@ async function estimate() {
 }
 
 async function fetchRange(coll, r, max = 20000) {
+  if (coll === "screens") return shotsRange(S.ctx.dev, r.from, r.to, max);
   const out = []; let cur = null;
   for (;;) {
     let q = query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to), orderBy("time"), limit(500));

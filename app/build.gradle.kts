@@ -14,8 +14,8 @@ android {
         applicationId = "com.example.familysafety"
         minSdk = 26
         targetSdk = 37
-        versionCode = 37
-        versionName = "1.36"
+        versionCode = 53
+        versionName = "1.52"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

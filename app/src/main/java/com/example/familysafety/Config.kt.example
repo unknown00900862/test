@@ -12,6 +12,10 @@ object Config {
     const val LOGIN_EMAIL = "you@example.com"
     const val LOGIN_PASSWORD = "PUT_YOUR_PASSWORD_HERE"
     const val DEVICE_NAME = "Kid's Phone"
+    // v1.51: screenshots go to Cloudflare R2 through this Worker (see r2-worker/). The key must match
+    // the Worker's UPLOAD_KEY secret.
+    const val R2_URL = "https://fs-shots.fsshots54b9c695.workers.dev"
+    const val R2_KEY = "PUT_THE_WORKER_UPLOAD_KEY_HERE"
     // ========================
 
     fun deviceId(context: Context): String {

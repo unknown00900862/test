@@ -194,7 +194,11 @@ class ScreenService : Service() {
         val deviceId = Config.deviceId(this)
         settingsReg = db.collection("devices").document(deviceId)
             .addSnapshotListener { snap, _ ->
-                val v = snap?.getLong("captureIntervalMs") ?: return@addSnapshotListener
+                if (snap == null) return@addSnapshotListener
+                // Write-budget caps (read first, so they update even when the interval is absent).
+                ShotFilter.dailyCap = (snap.getLong("dailyShotCap") ?: 0L).toInt()
+                ShotFilter.intervalCap = (snap.getLong("intervalShotCap") ?: 0L).toInt()
+                val v = snap.getLong("captureIntervalMs") ?: return@addSnapshotListener
                 intervalMs = v
                 periodicEnabled = v > 0
                 Log.d(TAG, "auto-capture interval = $intervalMs ms (enabled=$periodicEnabled)")
@@ -288,6 +292,16 @@ class ScreenService : Service() {
     private fun uploadBitmap(bitmap: Bitmap, instant: Boolean) {
         if (FirebaseAuth.getInstance().currentUser == null) return
 
+        // v1.47 write-budget guard (same filter the accessibility path uses): drop automatic
+        // shots that add nothing — a blank/idle screen, the home launcher / lock screen, a
+        // screen identical to the last one — and honour the daily + rolling per-interval caps.
+        // No foreground package is available on this MediaProjection path, so pass null (home
+        // detection by package is skipped, but blank / duplicate / caps still apply).
+        if (!instant) {
+            val verdict = ShotFilter.check(this, bitmap, null)
+            if (verdict != null) { ShotFilter.noteSkipped(this, verdict); return }
+        }
+
         // Shrink + compress so the image fits inside a Firestore document (free, no Storage).
         val scaled = scaleDown(bitmap, 720)
         val baos = ByteArrayOutputStream()
@@ -320,7 +334,10 @@ class ScreenService : Service() {
                 "image" to b64
             )
         )
-            .addOnSuccessListener { Log.d(TAG, "screenshot saved ($type, ${b64.length} chars)") }
+            .addOnSuccessListener {
+                Log.d(TAG, "screenshot saved ($type, ${b64.length} chars)")
+                if (!instant) ShotFilter.noteUploaded(this)
+            }
             .addOnFailureListener { Log.w(TAG, "Firestore write failed", it) }
 
         // Folder index: one small doc per hour, with a running count of shots.

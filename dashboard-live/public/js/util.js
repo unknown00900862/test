@@ -63,6 +63,13 @@ export function avatar(name, size = 36) {
   return '<span class="av" style="width:' + size + "px;height:" + size + "px;font-size:" + Math.round(size * 0.42) +
     "px;background:" + avatarColor(name) + '">' + esc(initial(name)) + "</span>";
 }
+/** A contact's saved photo as a data URL, or "" if none. */
+export const contactPhotoSrc = (c) => (c && c.photo ? "data:image/" + (c.photoFmt || "jpeg") + ";base64," + c.photo : "");
+/** Photo avatar when a picture is available, else the coloured initial. */
+export function avatarImg(src, name, size = 36) {
+  if (!src) return avatar(name, size);
+  return '<img class="av av-img" loading="lazy" decoding="async" style="width:' + size + "px;height:" + size + 'px" src="' + esc(src) + '" alt="">';
+}
 
 const APP_EMOJI = {
   "com.whatsapp": "🟢", "com.whatsapp.w4b": "🟢", "org.telegram.messenger": "✈️", "com.instagram.android": "📸",
@@ -71,7 +78,7 @@ const APP_EMOJI = {
   "org.thoughtcrime.securesms": "🔵", "com.viber.voip": "🟣", "jp.naver.line.android": "🟩", "com.twitter.android": "🐦",
   "com.google.android.gm": "✉️", "com.android.chrome": "🌐",
 };
-export const appEmoji = (pkg) => APP_EMOJI[pkg] || "🔔";
+export const appEmoji = (pkg) => APP_EMOJI[pkg] || (BROWSER_PKGS.has(pkg) ? "🌐" : "🔔");
 
 export const CHAT_PKGS = new Set([
   "com.whatsapp", "com.whatsapp.w4b", "org.telegram.messenger", "org.thoughtcrime.securesms",
@@ -99,6 +106,16 @@ export const SOCIAL_BROWSER_PKGS = new Set([
   "com.vivaldi.browser", "com.yandex.browser", "mark.via.gp",
 ]);
 export const isTrackedApp = (pkg) => SOCIAL_BROWSER_PKGS.has(pkg);
+
+// Web browsers specifically — so an app's drill-in can show its visited URLs as browsing history.
+export const BROWSER_PKGS = new Set([
+  "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.brave.browser", "org.mozilla.firefox",
+  "org.mozilla.focus", "com.microsoft.emmx", "com.opera.browser", "com.opera.mini.native", "com.opera.gx",
+  "com.sec.android.app.sbrowser", "com.duckduckgo.mobile.android", "com.UCMobile.intl", "com.kiwibrowser.browser",
+  "com.vivaldi.browser", "com.yandex.browser", "mark.via.gp",
+]);
+export const isBrowser = (pkg) => BROWSER_PKGS.has(pkg);
+export const isChatApp = (pkg) => CHAT_PKGS.has(pkg);
 
 /** Which chat a notification belongs to (new docs carry conv/sender; older ones only a title). */
 export function notifConv(nf) {
@@ -135,7 +152,11 @@ export const APP_NAMES = {
 export const CLD = "https://res.cloudinary.com/isytujm2/image/upload/";
 /** Small grid image. Cloudinary first; falls back to the older base64 formats. */
 export function thumbSrc(s) {
-  if (s.cldId) return CLD + "c_limit,w_240,q_auto,f_auto/" + s.cldId;
+  if (s._blob) return s._blob;                    // archived day opened from Google Drive
+  // No Cloudinary transformations (v1.40 fix): every derived thumbnail costs transformation
+  // credits, and these had used 136 of the free plan's 25 monthly credits (573%). The uploaded
+  // file is already a ~12 KB 720px WebP, so the original is just as fast as a thumbnail.
+  if (s.cldId) return s.cldUrl || CLD + s.cldId;
   if (s.thumbUrl) return s.thumbUrl;
   if (s.thumb) return "data:image/" + (s.thumbFmt || s.fmt || "webp") + ";base64," + s.thumb;
   if (s.image) return "data:image/" + (s.fmt || "jpeg") + ";base64," + s.image;
@@ -143,7 +164,8 @@ export function thumbSrc(s) {
 }
 /** Full image if it's directly addressable; "" means: fetch screenFull/{id}. */
 export function fullSrc(s) {
-  if (s.cldId) return s.cldUrl || (CLD + "q_auto,f_auto/" + s.cldId);
+  if (s._blob) return s._blob;
+  if (s.cldId) return s.cldUrl || CLD + s.cldId;
   if (s.fullUrl) return s.fullUrl;
   if (s.image) return "data:image/" + (s.fmt || "jpeg") + ";base64," + s.image;
   return "";
@@ -158,11 +180,40 @@ export function b64ToBytes(b64) {
 // Audio is stored under Cloudinary's "video" resource type, so both share this delivery base.
 export const CLDV = "https://res.cloudinary.com/isytujm2/video/upload/";
 /** Low-bitrate derivative for fast in-dashboard playback (q_auto:low). "" if not a Cloudinary file. */
-export const cldMediaLow = (m) => (m && m.cldId ? CLDV + "q_auto:low/" + m.cldId + (m.kind === "video" ? ".mp4" : ".mp3") : "");
+// Now the ORIGINAL file too: a q_auto:low derivative is charged per second of video transformed.
+export const cldMediaLow = (m) => (m && m.cldId ? (m.cldUrl || CLDV + m.cldId) : "");
 /** Untouched original, for download. "" if not a Cloudinary file. */
 export const cldMediaOrig = (m) => (m && m.cldId ? (m.cldUrl || CLDV + m.cldId) : "");
 
 // ---------- ui ----------
+// Global "working" indicator in the top header. Deletes/restores run in the background, so this is
+// the only visible sign they're in flight. Reference-counted so overlapping operations stay correct.
+let _busy = 0;
+export function busy(on, label) {
+  _busy = Math.max(0, _busy + (on ? 1 : -1));
+  const el = document.getElementById("busy"); if (!el) return;
+  if (_busy > 0) { const t = el.querySelector(".busy-t"); if (label && t) t.textContent = label; el.classList.remove("hidden"); }
+  else el.classList.add("hidden");
+}
+/** Run an async job while the header shows the busy indicator (always cleared, even on error). */
+export async function withBusy(label, fn) { busy(true, label); try { return await fn(); } finally { busy(false); } }
+
+/** "N changes waiting to sync" pill: shown while writes are queued locally but not yet accepted
+ *  by the server (offline, or the free plan's daily write limit is used up). */
+let _pending = 0;
+export function pendingSync(delta) {
+  _pending = Math.max(0, _pending + delta);
+  let el = document.getElementById("syncPill");
+  if (!el) {
+    const top = document.querySelector("header.top"); if (!top) return;
+    el = document.createElement("span"); el.id = "syncPill"; el.className = "sync-pill hidden";
+    el.title = "Your changes are already saved on this device. They reach the database automatically — right away, or after the daily free-write limit resets. Nothing is lost; you can close the page.";
+    top.appendChild(el);
+  }
+  el.textContent = "✓ " + _pending + " saved · syncing…";
+  el.classList.toggle("hidden", _pending === 0);
+}
+
 let _toastT = null;
 export function toast(msg) {
   const t = $("#toast");
@@ -175,11 +226,23 @@ export const errorBox = (e) => '<div class="empty"><div class="empty-ic">⚠️<
 
 // ---------- dialogs ----------
 /** Confirm dialog -> Promise<boolean>. */
-export function confirmBox({ title, message = "", okText = "OK", danger = true }) {
+/** Shared delete preference: true = skip the recycle bin and delete for good. Set by the
+ *  "Delete permanently" checkbox that confirmBox shows on every recycle-bin delete. */
+export const deletePrefs = { permanent: localStorage.getItem("fsl_perm_delete") === "1" };
+export function confirmBox({ title, message = "", okText = "OK", danger = true, permanent }) {
+  // Every delete that would go to the recycle bin offers a "Delete permanently" checkbox.
+  const offer = permanent !== undefined ? permanent : /recycle bin/i.test(message);
   return new Promise((resolve) => {
     const m = h('<div class="modal"><div class="sheet"><h3>' + esc(title) + '</h3><p class="muted">' + esc(message) + "</p>" +
+      (offer ? '<label class="perm-del"><input type="checkbox" data-perm' + (deletePrefs.permanent ? " checked" : "") + '> <b>Delete permanently</b> — skip the recycle bin (can\'t be restored). Faster, uses half the database writes, and still works when the daily write limit is reached.</label>' : "") +
       '<div class="sheet-btns"><button class="ghost" data-v="0">Cancel</button><button class="' + (danger ? "danger" : "primary") + '" data-v="1">' + esc(okText) + "</button></div></div></div>");
-    m.onclick = (e) => { const v = e.target.dataset.v; if (v !== undefined || e.target === m) { m.remove(); resolve(v === "1"); } };
+    m.onclick = (e) => {
+      const v = e.target.dataset.v; if (v === undefined && e.target !== m) return;
+      const cb = m.querySelector("[data-perm]");
+      if (cb && v === "1") { deletePrefs.permanent = cb.checked; localStorage.setItem("fsl_perm_delete", cb.checked ? "1" : "0"); }
+      else if (!cb && v === "1") deletePrefs.permanent = false;
+      m.remove(); resolve(v === "1");
+    };
     document.body.appendChild(m);
     m.querySelector('[data-v="1"]').focus();
   });
@@ -293,3 +356,31 @@ export function loadLeaflet() {
 
 /** Normalise a phone number to its last 10 digits for matching. */
 export const numKey = (n) => String(n || "").replace(/\D/g, "").slice(-10);
+
+// ---------- deleted-message recovery ----------
+// What apps put in place of a message the sender deleted/unsent. The phone already saved the
+// ORIGINAL earlier (its own notification / on-screen capture), so the dashboard can show both.
+export const DELETED_RE = /^(🚫\s*)?(this message was deleted|you deleted this message|this message was unsent|message (was )?(deleted|unsent)|this message has been deleted|you unsent a message|.{1,60} unsent a message|.{1,60} deleted (this|a) message|deleted message|message deleted|this message is no longer available)\.?$/i;
+export const isDeletedText = (t) => DELETED_RE.test(String(t || "").trim());
+/** Exact text variants (for Firestore `in` queries; max 10). */
+export const DELETED_TEXTS = ["This message was deleted", "You deleted this message", "This message was unsent", "You unsent a message",
+  "🚫 This message was deleted", "This message has been deleted", "Message deleted", "This message was deleted.", "Deleted message", "Message unsent"];
+
+/** Pair each "This message was deleted" notification with the original it replaced. WhatsApp &
+ *  co. re-post the deleted message with the SAME message timestamp, so the match is exact.
+ *  Returns { orig: Map(placeholderId -> original|null), deletedIds: Set(original ids) }. */
+export function matchDeleted(msgs) {
+  const orig = new Map(), deletedIds = new Set();
+  const real = msgs.filter((m) => !isDeletedText(m.text));
+  for (const p of msgs) {
+    if (!isDeletedText(p.text)) continue;
+    const t = p.time || 0;
+    let o = real.find((m) => (m.time || 0) === t && (m.sender || "") === (p.sender || "")) ||
+            real.find((m) => Math.abs((m.time || 0) - t) <= 2000 && (m.conv || "") === (p.conv || ""));
+    orig.set(p.id, o || null);
+    if (o) deletedIds.add(o.id);
+  }
+  return { orig, deletedIds };
+}
+/** Red "deleted" badge used everywhere. */
+export const delBadge = (txt = "Deleted") => '<span class="del-badge">🚫 ' + esc(txt) + "</span>";

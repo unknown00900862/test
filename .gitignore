@@ -3,6 +3,7 @@
 app/src/main/java/com/example/familysafety/Config.kt
 app/google-services.json
 maintenance/config.json
+maintenance/r2_upload_key.txt
 maintenance/state.json
 maintenance/*.log
 maintenance/*.out

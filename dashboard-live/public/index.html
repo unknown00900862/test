@@ -22,7 +22,7 @@
   </script>
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
-  <link rel="preconnect" href="https://res.cloudinary.com" crossorigin>
+  <link rel="preconnect" href="https://fs-shots.fsshots54b9c695.workers.dev" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <link rel="modulepreload" href="js/app.js">
   <link rel="modulepreload" href="js/fb.js">
@@ -46,6 +46,7 @@
   <div id="shell" class="shell hidden">
     <header class="top">
       <div class="devpick"><span class="dot" id="devDot"></span><select id="device" aria-label="Device"></select></div>
+      <span id="busy" class="busy hidden" role="status" aria-live="polite"><span class="spin"></span><span class="busy-t">Working…</span></span>
       <button id="themeBtn" class="iconbtn" title="Light / dark mode" aria-label="Switch light or dark mode"></button>
       <button id="signout" class="iconbtn" title="Sign out" aria-label="Sign out"></button>
     </header>

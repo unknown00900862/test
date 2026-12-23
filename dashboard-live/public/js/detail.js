@@ -1,10 +1,12 @@
 // Shared "full info" popup. Tap any link, text line, voice note, video or chat message and see
+import { shotsRange } from "./shotstore.js";
 // WHO it involved, WHOM it was with, exactly WHEN, the conversation around that moment, any calls,
 // and the screenshots captured at the same time. Everything is correlated client-side by time + app
 // across the collections the phone already writes (notifications / events / screens / calls), so it
 // needs no app update. Where the source genuinely doesn't record a sender (a loose link, a media
 // file), the conversation is MATCHED BY TIME and labelled as such rather than guessed silently.
 import { db, sub, doc, getDoc, getDocs, query, where, orderBy, limit } from "./fb.js";
+import { eventsRange } from "./evstore.js";
 import {
   $, esc, h, sheet, loading, errorBox, toast, fmtDateTime, fmtTimeSec, fmtDay, fmtBytes,
   appEmoji, APP_NAMES, notifConv, isOutgoing, isNotifNoise, fullSrc, thumbSrc, imageLightbox,
@@ -46,6 +48,8 @@ function itemPkg(item) {
 const appLabel = (item, pkg) => item.app || APP_NAMES[pkg] || pkg || "Unknown";
 
 async function near(dev, coll, t, w) {
+  if (coll === "events") return (await eventsRange(dev, t - w, t + w, 200).catch(() => [])).slice(0, 100).reverse();
+  if (coll === "screens") return (await shotsRange(dev, t - w, t + w, 200).catch(() => [])).slice(0, 100);
   try {
     const snap = await getDocs(query(sub(dev, coll), where("time", ">=", t - w), where("time", "<", t + w), orderBy("time", "asc"), limit(100)));
     return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
@@ -122,6 +126,9 @@ function metaGrid(item, pkg, ww) {
   if (ww && ww.from) { rows.push(["From", ww.from]); rows.push(["To", ww.to]); }
   else if (ww && ww.conv) rows.push(["Conversation", "👤 " + esc(ww.conv) + (ww.matched ? ' <span class="dt-tag">matched by time</span>' : "")]);
   else if (item.kind !== "chat") rows.push(["Conversation", '<span class="muted">No chat found around this moment</span>']);
+  // Captured direction (from the v1.37 bubble-position tagging), when the source recorded it.
+  if (item.dir === "out") rows.push(["Direction", "➡ Sent by this phone"]);
+  else if (item.dir === "in") rows.push(["Direction", "⬅ Received"]);
   if (item.kind === "media") {
     rows.push(["Type", item.mediaKind === "video" ? "🎬 Video" : "🎧 Audio"]);
     if (item.sizeBytes) rows.push(["Size", fmtBytes(item.sizeBytes)]);
@@ -146,20 +153,44 @@ function timelineRow(x, item) {
     ' <span class="at">' + esc(fmtTimeSec(x.time || 0)) + "</span></div>";
 }
 
+// Drop raw UI noise (durations like "9m", bare timestamps, nav button labels) from the context list.
+const DT_DUR = /^\d+\s*(m|min|mins|h|hr|hrs|s|sec|secs|d|day|days|w)$/i;
+const DT_NAV = /^(back|home|search|like|share|more|close|follow|following|send|send message|reply|comment|view|play|pause|save|edit|delete|next|done|cancel|ok)$/i;
+const DT_UI = [/^select contacts?$/i, /^\d+ contacts?$/i, /^add up to \d+/i, /^new call link$/i, /^call a number$/i,
+  /^new contact$/i, /^schedule call$/i, /^frequently contacted$/i, /^new group$/i, /^new broadcast$/i,
+  /^new community$/i, /^communities$/i, /^message yourself$/i, /^linked devices$/i, /^starred messages$/i,
+  /^type a message$/i, /^chats?$/i, /^calls?$/i, /^updates?$/i, /^contacts on whatsapp$/i, /^invite to whatsapp$/i,
+  /^voice call$/i, /^video call$/i, /^tap to .+/i];
+function dtJunk(x) {
+  if (x._kind !== "ev") return false;
+  const t = String(x.text || x.url || "").trim();
+  if (!t) return true;
+  if (x.type === "link") return false;
+  return DT_DUR.test(t) || /^\d{1,2}:\d{2}/.test(t) || (x.type === "tap" && DT_NAV.test(t)) || DT_UI.some((re) => re.test(t)) || t.length < 2;
+}
+
 function view(item, pkg, { chatNf, evs, sh, calls }) {
   const ww = whoWhom(item, chatNf);
   const merged = [
     ...chatNf.map((x) => ({ ...x, _kind: "nf" })),
     ...evs.map((x) => ({ ...x, _kind: "ev" })),
     ...calls.map((x) => ({ ...x, _kind: "call" })),
-  ];
+  ].filter((x) => !dtJunk(x));
   if (item.kind === "chat" && item.id) merged.push({ ...item, package: item.pkg, _kind: "nf" });
   merged.sort((a, b) => (a.time || 0) - (b.time || 0));
+
+  // Group the context into clear, labelled sections instead of one cryptic stream.
+  const msgs = merged.filter((x) => x._kind === "nf" || (x._kind === "ev" && x.type === "message"));
+  const links = merged.filter((x) => x._kind === "ev" && x.type === "link");
+  const taps = merged.filter((x) => x._kind === "ev" && x.type === "tap");
+  const callRows = merged.filter((x) => x._kind === "call");
+  const section = (label, rows) => rows.length ? '<div class="dt-grp"><div class="dt-grp-h">' + label + ' <span class="muted small">' + rows.length + "</span></div>" +
+    '<div class="dt-tl">' + rows.map((x) => timelineRow(x, item)).join("") + "</div></div>" : "";
 
   let html = '<div class="dt-head">' + headContent(item) + "</div>" + metaGrid(item, pkg, ww);
   html += '<h4 class="dt-sec">Around this moment</h4>';
   html += merged.length
-    ? '<div class="dt-tl">' + merged.map((x) => timelineRow(x, item)).join("") + "</div>"
+    ? section("💬 Messages", msgs) + section("🔗 Links", links) + section("👆 Other taps", taps) + section("📞 Calls", callRows)
     : '<p class="muted small">Nothing else was captured within a few minutes of this.</p>';
   html += '<h4 class="dt-sec">Screenshots from this moment <span class="muted small">' + (sh.length ? sh.length : "none") + "</span></h4>";
   html += sh.length ? '<div class="dt-shots">' + sh.map((s) => '<div class="dt-shot" data-sid="' + esc(s.id) + '"><img loading="lazy" alt=""></div>').join("") + "</div>"

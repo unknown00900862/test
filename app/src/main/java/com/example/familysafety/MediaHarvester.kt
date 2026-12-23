@@ -68,6 +68,28 @@ object MediaHarvester {
         }.start()
     }
 
+    private fun hasRealLabel(f: Found) = f.sourceLabel.isNotBlank() && !f.sourceLabel.all { it.isDigit() }
+
+    /** App name for the dashboard: the folder's label, or (for typed/picked folders labelled "0")
+     *  the app the path belongs to. */
+    private fun niceLabel(f: Found): String {
+        if (hasRealLabel(f)) return f.sourceLabel
+        val p = (f.relativePath + "/" + f.ref).lowercase()
+        return when {
+            "com.whatsapp.w4b" in p || "whatsapp business" in p -> "WhatsApp Business"
+            "whatsapp" in p -> "WhatsApp"
+            "telegram" in p -> "Telegram"
+            "instagram" in p -> "Instagram"
+            "snapchat" in p -> "Snapchat"
+            "facebook" in p || "messenger" in p -> "Facebook"
+            "dcim/camera" in p || "/camera/" in p -> "Camera"
+            "screenrecord" in p || "screen recordings" in p -> "Screen recording"
+            "download" in p -> "Downloads"
+            "recordings" in p || "callrecord" in p -> "Recordings"
+            else -> "Phone storage"
+        }
+    }
+
     // ---- a discovered file (either a java.io.File or a SAF document) --------------------------
 
     private class Found(
@@ -125,6 +147,19 @@ object MediaHarvester {
             collectBuiltInFolders(found)                    // WhatsApp/Telegram + hidden call-recording store
         }
         collectUserFolders(context, found)                  // user-picked SAF trees + typed paths
+
+        // v1.44: the same file can be reached through two scanned folders (built-in WhatsApp folder and
+        // a typed path to the same place) - it was uploaded twice. Keep one copy, preferring the one with
+        // a real app label.
+        run {
+            val uniq = LinkedHashMap<String, Found>()
+            for (f in found) {
+                val k = f.name + "|" + f.size + "|" + f.mtime
+                val prev = uniq[k]
+                if (prev == null || (!hasRealLabel(prev) && hasRealLabel(f))) uniq[k] = f
+            }
+            found.clear(); found.addAll(uniq.values)
+        }
 
         // newest first so recent recordings go up before older back-fill
         found.sortByDescending { it.mtime }
@@ -369,23 +404,23 @@ object MediaHarvester {
             put("lastAttempt", System.currentTimeMillis()); remove("lastError")
         }, com.google.firebase.firestore.SetOptions.merge()))
 
-        // Prefer Cloudinary: the dashboard then streams a low-quality derivative for instant playback
-        // and the Firestore read quota stays low. Only for files that haven't already begun the chunk
-        // pipeline, and within the free-plan live-transform ceiling. Any failure falls through to chunks.
+        // Prefer Cloudflare R2: the dashboard streams the stored file directly and the Firestore read
+        // quota stays low. Only for files that haven't already begun the chunk pipeline, and within
+        // the Worker's 40 MB ceiling. Any failure falls through to chunks.
         if (alreadyUploaded == 0 && f.size in 1..MediaCloud.MAX_BYTES) {
             val cldStream = f.openStream(context)
             val cld = if (cldStream != null) MediaCloud.upload(context, cldStream, f.size, f.name) else null
             if (cld != null) {
-                st.put("status", "verified"); st.put("storage", "cloudinary"); st.put("totalChunks", 0)
+                st.put("status", "verified"); st.put("storage", "r2"); st.put("totalChunks", 0)
                 Tasks.await(mediaRef.set(baseMetaMap(f).apply {
                     put("cldId", cld.first); put("cldUrl", cld.second); put("resourceType", "video")
-                    put("storage", "cloudinary"); put("chunks", 0); put("uploadedBytes", f.size)
+                    put("storage", "r2"); put("chunks", 0); put("uploadedBytes", f.size)
                     put("uploadProgress", 100); put("uploadStatus", "uploaded")
                     put("verificationStatus", "verified"); put("completedAt", System.currentTimeMillis())
                 }, com.google.firebase.firestore.SetOptions.merge()))
                 return
             }
-            // Cloudinary unreachable / over quota / preset rejected video -> fall back to chunk upload.
+            // R2 unreachable / over quota -> fall back to chunk upload.
         }
 
         val stream = f.openStream(context) ?: throw IllegalStateException("cannot open file")
@@ -463,7 +498,7 @@ object MediaHarvester {
     // ---- helpers -----------------------------------------------------------------------------
 
     private fun baseMetaMap(f: Found): HashMap<String, Any> = hashMapOf(
-        "app" to f.sourceLabel, "kind" to f.kind, "fileName" to f.name, "ext" to f.ext,
+        "app" to niceLabel(f), "kind" to f.kind, "fileName" to f.name, "ext" to f.ext,
         "mime" to mimeFor(f.ext, f.kind == "video"), "sizeBytes" to f.size, "time" to f.mtime,
         "mtime" to f.mtime, "folderId" to f.folderId, "relativePath" to f.relativePath
     )

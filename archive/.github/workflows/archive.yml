@@ -1,0 +1,33 @@
+# Daily FamilySafety archive -> Google Drive. Runs at 15:00 IST (09:30 UTC), after the daily
+# Firestore quota reset (13:30 IST), so it never competes with the phones for yesterday's quota.
+name: FamilySafety archive
+on:
+  schedule:
+    - cron: "30 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (build zips but don't upload or delete)"
+        default: "0"
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Archive days older than 7 days
+        run: python archive_job.py
+        env:
+          FS_EMAIL: ${{ secrets.FS_EMAIL }}
+          FS_PASSWORD: ${{ secrets.FS_PASSWORD }}
+          CLD_API_KEY: ${{ secrets.CLD_API_KEY }}
+          CLD_API_SECRET: ${{ secrets.CLD_API_SECRET }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          KEEP_DAYS: "7"
+          MAX_DAYS_PER_RUN: "3"
+          DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}

@@ -39,7 +39,7 @@ API = "https://firestore.googleapis.com/v1/"
 DRY = "--dry-run" in sys.argv
 CLD_AUTH = "Basic " + base64.b64encode(("%s:%s" % (CFG["api_key"], CFG["api_secret"])).encode()).decode()
 # Only the small fields are pulled when scanning (the base64 image is fetched just when migrating).
-SEL = {"fields": [{"fieldPath": p} for p in ("time", "important", "cldId", "cldFolder", "thumbFmt", "fmt")]}
+SEL = {"fields": [{"fieldPath": p} for p in ("time", "important", "cldId", "cldFolder", "thumbFmt", "fmt", "batch", "items")]}
 WORKERS = int(CFG.get("parallel_uploads", 6))   # images moved at the same time
 _lock = threading.Lock()
 _move_blocked = threading.Event()   # set when Cloudinary's Admin API hourly limit is hit
@@ -206,7 +206,22 @@ def folder_for(devname, t_ms):
 
 
 def cld_upload(data_uri, folder):
-    """Signed upload straight into `folder` (the app's unsigned uploads can't choose a folder)."""
+    """Upload one image. v1.51: to Cloudflare R2 (returns ("r2:<key>", url)); Cloudinary only if R2 fails.
+    Cloudinary: signed upload straight into `folder` (the app's unsigned uploads can't choose a folder)."""
+    k = r2_key()
+    if k:
+        try:
+            head, b64 = data_uri.split(",", 1)
+            ctype = head[5:].split(";")[0] or "image/webp"
+            dev = re.sub(r"[^A-Za-z0-9_-]+", "_", folder.split("/")[1] if "/" in folder else "pc")
+            req = urllib.request.Request(R2_URL + "/u?dev=%s&t=%d" % (dev, int(time.time() * 1000)), data=base64.b64decode(b64),
+                                         method="PUT", headers={"X-Key": k, "Content-Type": ctype, "User-Agent": "fs-maintenance"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                j = json.loads(r.read())
+            if j.get("key"):
+                return ("r2:" + j["key"], j["url"])
+        except Exception as e:
+            log("   R2 upload failed (%s) - trying Cloudinary" % e)
     ts = str(int(time.time()))
     sig = hashlib.sha1(("asset_folder=%s&timestamp=%s%s" % (folder, ts, CFG["api_secret"])).encode()).hexdigest()
     body = urllib.parse.urlencode({"file": data_uri, "asset_folder": folder, "timestamp": ts,
@@ -235,9 +250,61 @@ def cld_move(public_id, folder):
     return False
 
 
+
+# ---------------- Cloudflare R2 (app v1.51+ screenshots: cldId = "r2:<key>") ----------------
+R2_URL = "https://fs-shots.fsshots54b9c695.workers.dev"
+
+
+def r2_key():
+    k = os.environ.get("R2_UPLOAD_KEY", "")
+    if not k:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "maintenance", "r2_upload_key.txt")
+        if os.path.exists(p):
+            k = open(p, encoding="utf-8").read().strip()
+    return k
+
+
+def r2_delete(keys):
+    """Delete R2 objects via the fs-shots Worker. Returns how many were deleted."""
+    gone, k = 0, r2_key()
+    if not keys or not k:
+        return 0
+    for i in range(0, len(keys), 500):
+        part = keys[i:i + 500]
+        req = urllib.request.Request(R2_URL + "/del", data=json.dumps({"keys": part}).encode(), method="POST",
+                                     headers={"X-Key": k, "Content-Type": "application/json", "User-Agent": "fs-maintenance"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                gone += int(json.loads(r.read()).get("deleted", 0))
+        except Exception as e:
+            print("   R2 delete failed: %s" % e)
+    return gone
+
+
+def r2_deldev(dev):
+    """Delete EVERY screenshot of one device (prefix s/<dev>/) via the Worker. Returns how many."""
+    k = r2_key()
+    if not k:
+        return 0
+    req = urllib.request.Request(R2_URL + "/deldev", data=json.dumps({"dev": dev}).encode(), method="POST",
+                                 headers={"X-Key": k, "Content-Type": "application/json", "User-Agent": "fs-maintenance"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return int(json.loads(r.read()).get("deleted", 0))
+    except Exception as e:
+        print("   R2 deldev failed: %s" % e)
+        return 0
+
+
+def split_r2(ids):
+    """(cloudinary ids, r2 keys)"""
+    return [x for x in ids if not x.startswith("r2:")], [x[3:] for x in ids if x.startswith("r2:")]
+
+
 def cld_delete(ids, resource_type="image"):
     # Audio/video assets live under Cloudinary's "video" resource type; images under "image".
-    gone = 0
+    ids, r2 = split_r2(ids)
+    gone = r2_delete(r2)
     for i in range(0, len(ids), 100):
         part = ids[i:i + 100]
         q = "&".join("public_ids[]=" + urllib.parse.quote(x, safe="") for x in part)
@@ -284,9 +351,11 @@ def important_days(fs, dev):
 def migrate_one(fs, dev, devname, sid, sf):
     """One screenshot: base64 -> Cloudinary (into its day/hour folder), or, if it's already on
     Cloudinary but not yet foldered, move it into its folder. Returns 'migrated'/'moved'/None."""
+    if sf.get("batch") or sf.get("items"):
+        return None   # app v1.50+ bundle: every item is already on Cloudinary
     folder = folder_for(devname, sf.get("time"))
     if sf.get("cldId"):
-        if sf.get("cldFolder") == folder:
+        if sf["cldId"].startswith("r2:") or sf.get("cldFolder") == folder:   # R2 has no folders to move into
             return None
         if not cld_move(sf["cldId"], folder):
             return None
@@ -367,6 +436,9 @@ def retention(fs, dev, cutoff, budget, imp_days):
                         writes.append({"delete": name_of(dev, "screenFull", sid)})
                     if sf.get("cldId"):
                         cld_ids.append(sf["cldId"])
+                    for it in (sf.get("items") or []):   # app v1.50+ bundle
+                        if isinstance(it, dict) and it.get("cldId"):
+                            cld_ids.append(it["cldId"])
                 if len(shots) < 300:
                     break
             if kept == 0:
@@ -467,6 +539,35 @@ def cdn_trash(fs, dev):
     return len(ids) + len(vids)
 
 
+def cld_wipe(fs):
+    """Process the top-level cldWipe queue written by the dashboard's "Delete this device":
+       delete the device's whole R2 screenshot prefix + any queued Cloudinary image/video ids,
+       then remove each queue doc. Returns how many CDN files were removed."""
+    try:
+        docs = fs.list("/cldWipe")
+    except Exception as e:
+        print("   cldWipe list failed: %s" % e)
+        return 0
+    gone, writes = 0, []
+    for d in docs:
+        f = fields(d)
+        dev = f.get("dev") or ""
+        if f.get("r2Prefix") and dev:
+            n = r2_deldev(dev)
+            gone += n
+            log("   device wipe [%s]: removed %d screenshots from R2" % (dev, n))
+        ids = [x for x in (f.get("ids") or []) if x]
+        vids = [x for x in (f.get("vids") or []) if x]
+        if ids:
+            gone += cld_delete(ids, "image")
+        if vids:
+            gone += cld_delete(vids, "video")
+        writes.append({"delete": d["name"]})
+    if writes:
+        fs.commit(writes)
+    return gone
+
+
 def summary(fs, dev, now, cutoff, imp_days):
     old = recent = last24 = old_hours = 0
     for h in fs.list("/devices/%s/hours" % dev):
@@ -560,6 +661,9 @@ def run():
             t = cdn_trash(fs, dev)
             if t: log("   CDN cleanup: removed %d purged images from Cloudinary" % t)
             save_state(state)
+        # Device wipes requested from the dashboard (top-level, survives the device being deleted).
+        w = cld_wipe(fs)
+        if w: log("Device wipes: removed %d cloud files (R2 + Cloudinary)." % w)
     except QuotaExhausted:
         log("Firestore's free daily quota is used up - stopping here. The next run continues where this one left off.")
     except BudgetReached:

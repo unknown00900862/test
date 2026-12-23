@@ -1,10 +1,12 @@
 // "Summary" — what happened in a chosen period (today-so-far / yesterday / any day, narrowable to a
+import { countShotsRange, shotsRange } from "../shotstore.js";
 // single hour): a factual digest of every category with counts, expandable item lists, cross-category
 // bulk delete (checkboxes → recycle bin, restorable), and an export. No AI, nothing leaves Firebase.
 // (An optional AI-written paragraph can be enabled later; it would send text to Google's free AI.)
 import { sub, getDocs, query, where, orderBy, limit, startAfter, getCountFromServer } from "../fb.js";
+import { eventsRange } from "../evstore.js";
 import { $, esc, h, fmtDateTime, fmtTime, fmtTimeSec, fmtDay, dayKey, startOfDay, loading, empty, errorBox,
-  toast, confirmBox, promptBox, sheet, appEmoji, APP_NAMES, isNotifNoise, notifConv, isOutgoing, thumbSrc, CLD } from "../util.js";
+  toast, confirmBox, promptBox, sheet, appEmoji, APP_NAMES, isNotifNoise, notifConv, isOutgoing, thumbSrc, CLD, isDeletedText, matchDeleted, CHAT_PKGS } from "../util.js";
 import { binAndDelete } from "../actions.js";
 import { icon } from "../icons.js";
 
@@ -23,15 +25,17 @@ const HOURS = [["all", "All hours"]].concat(Array.from({ length: 24 }, (_, h) =>
 let S = null;
 
 export async function mount(view, ctx) {
-  S = { ctx, day: startOfDay(), hour: "all", el: null, open: null, sel: new Set(), data: {} };
+  S = { ctx, day: startOfDay(), to: null, hour: "all", el: null, open: null, sel: new Set(), data: {} };
   S.el = h('<div><div class="page-h"><h2>Summary</h2><span class="sp"></span>' +
     '<span class="chip on" data-day="today">Today</span><span class="chip" data-day="yest">Yesterday</span>' +
-    '<input type="date" id="smDate" class="small" style="width:auto">' +
+    '<label class="muted small sm-range">From <input type="date" id="smFrom" class="small" style="width:auto"></label>' +
+    '<label class="muted small sm-range">to <input type="date" id="smTo" class="small" style="width:auto"></label>' +
     '<select id="smHour" class="small">' + HOURS.map(([v, l]) => '<option value="' + v + '">' + l + "</option>").join("") + "</select>" +
     '<button class="small ghost" id="smRefresh" title="Reload">' + icon("refresh", 16) + "</button></div>" +
     '<p class="muted small" style="margin:-6px 0 12px">What happened in the chosen period. Tick categories to delete them (to the recycle bin), or export the whole summary.</p>' +
     '<div id="smBody">' + loading() + "</div>" +
     '<div class="sm-actions" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px">' +
+    '<button class="small ghost" id="smSelAll">' + icon("select", 15) + " Select all</button>" +
     '<button class="small" id="smExport">' + icon("download", 15) + " Export summary</button>" +
     '<button class="small danger" id="smDelete" disabled>' + icon("trash", 15) + ' Delete ticked → recycle bin</button>' +
     '<button class="small ghost" id="smAI" title="Optional, needs setup">✨ AI summary</button></div></div>');
@@ -39,37 +43,49 @@ export async function mount(view, ctx) {
 
   S.el.querySelector(".page-h").onclick = (e) => {
     const c = e.target.closest("[data-day]"); if (!c) return;
-    S.day = c.dataset.day === "yest" ? startOfDay() - 86400000 : startOfDay();
+    S.day = c.dataset.day === "yest" ? startOfDay() - 86400000 : startOfDay(); S.to = null;
     S.el.querySelectorAll("[data-day]").forEach((x) => x.classList.toggle("on", x === c));
-    $("#smDate", S.el).value = ""; load();
+    $("#smFrom", S.el).value = ""; $("#smTo", S.el).value = ""; load();
   };
-  $("#smDate", S.el).onchange = (e) => {
+  $("#smFrom", S.el).onchange = (e) => {
     if (!e.target.value) return;
     S.day = new Date(e.target.value + "T00:00:00").getTime();
     S.el.querySelectorAll("[data-day]").forEach((x) => x.classList.remove("on"));
     load();
   };
+  $("#smTo", S.el).onchange = (e) => {
+    S.to = e.target.value ? new Date(e.target.value + "T00:00:00").getTime() : null;
+    S.el.querySelectorAll("[data-day]").forEach((x) => x.classList.remove("on"));
+    load();
+  };
   $("#smHour", S.el).onchange = (e) => { S.hour = e.target.value; load(); };
   $("#smRefresh", S.el).onclick = () => load();
+  $("#smSelAll", S.el).onclick = () => { const all = CATS.every(([k]) => S.sel.has(k)); CATS.forEach(([k]) => all ? S.sel.delete(k) : S.sel.add(k)); render(); };
   $("#smExport", S.el).onclick = exportSummary;
   $("#smDelete", S.el).onclick = deleteTicked;
   $("#smAI", S.el).onclick = aiSummary;
   load();
 }
 
+const isRange = () => S.to && S.to >= S.day;
 const range = () => {
+  if (isRange()) return { from: S.day, to: S.to + 86400000 };            // From..To (inclusive), hour ignored
   const from = S.hour === "all" ? S.day : S.day + Number(S.hour) * 3600000;
   const to = S.hour === "all" ? S.day + 86400000 : from + 3600000;
   return { from, to };
 };
-const periodLabel = () => fmtDay(S.day) + (S.hour === "all" ? "" : " · " + (HOURS.find(([v]) => v === S.hour) || [, ""])[1]) +
-  (dayKey(S.day) === dayKey(Date.now()) && S.hour === "all" ? " (so far)" : "");
+const periodLabel = () => isRange()
+  ? fmtDay(S.day) + " → " + fmtDay(S.to)
+  : fmtDay(S.day) + (S.hour === "all" ? "" : " · " + (HOURS.find(([v]) => v === S.hour) || [, ""])[1]) +
+    (dayKey(S.day) === dayKey(Date.now()) && S.hour === "all" ? " (so far)" : "");
 
 async function count(coll, r) {
-  try { return (await getCountFromServer(query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to)))).data().count; }
+  try { if (coll === "screens") return await countShotsRange(S.ctx.dev, r.from, r.to); return (await getCountFromServer(query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to)))).data().count; }
   catch (e) { return null; }
 }
 async function fetchRange(coll, r, max = 2000) {
+  if (coll === "events") return (await eventsRange(S.ctx.dev, r.from, r.to, max)).reverse();
+  if (coll === "screens") return (await shotsRange(S.ctx.dev, r.from, r.to, max)).slice(0, max);
   const out = []; let cur = null;
   for (;;) {
     let q = query(sub(S.ctx.dev, coll), where("time", ">=", r.from), where("time", "<", r.to), orderBy("time"), limit(500));
@@ -151,8 +167,14 @@ async function fillDetail(k) {
     try { S.data[k] = await fetchRange(cat[1], r); } catch (e) { box.innerHTML = errorBox(e); return; }
   }
   let rows = S.data[k];
+  const raw = rows.length;
   if (k === "notifications") rows = rows.filter((x) => !isNotifNoise(x));
-  if (!rows.length) { box.innerHTML = '<div class="muted small">Nothing.</div>'; return; }
+  if (!rows.length) {
+    // Count can be > 0 while the list looks empty: those were background/duplicate notifications
+    // (e.g. "checking for new messages") that are hidden, so explain instead of a bare "Nothing".
+    box.innerHTML = '<div class="muted small">' + (raw ? raw + " background / duplicate item" + (raw === 1 ? "" : "s") + " here — nothing worth showing individually." : "Nothing to show.") + "</div>";
+    return;
+  }
   // Screenshots: show actual thumbnails (a bare list of timestamps is useless). Each opens
   // the full image in a new tab; the time is a small caption + hover title.
   if (k === "screens") {
@@ -176,12 +198,13 @@ async function deleteTicked() {
   if (!cats.length) return;
   const r = range();
   if (!(await confirmBox({ title: "Delete " + cats.length + " categor" + (cats.length === 1 ? "y" : "ies") + "?",
-    message: "Everything in those categories for " + periodLabel() + " moves to the recycle bin (restorable for 7 days).", okText: "Delete" }))) return;
+    message: "Everything in those categories for " + periodLabel() + " moves to the recycle bin (restorable for 7 days)." + (isRange() ? " This covers the whole date range." : ""), okText: "Delete" }))) return;
   const btn = $("#smDelete", S.el); btn.disabled = true; btn.textContent = "Deleting…";
   let total = 0;
   try {
     for (const [k, coll, , , kind] of cats) {
-      const docs = S.data[k] || await fetchRange(coll, r);
+      // For a multi-day range, fetch the whole span (not the 2 000-capped preview cache).
+      const docs = isRange() ? await fetchRange(coll, r, 20000) : (S.data[k] || await fetchRange(coll, r));
       const rows = k === "notifications" ? docs.filter((x) => !isNotifNoise(x)) : docs;
       const entries = rows.map((d) => ({ coll, id: d.id, kind, data: d, label: coll, sub: fmtDateTime(d.time || 0) }));
       if (entries.length) { await binAndDelete(S.ctx.dev, entries); total += entries.length; }
@@ -228,11 +251,16 @@ async function aiSummary() {
   const { el, close } = sheet("✨ AI summary — " + periodLabel(), loading("Gathering this period and asking the AI…"));
   try {
     const r = range();
-    const [notifs, events, calls, appcalls] = await Promise.all([
-      fetchRange("notifications", r, 400), fetchRange("events", r, 300), fetchRange("callLogs", r, 100), fetchRange("appCalls", r, 100),
+    const [notifs, events, calls, appcalls, shots] = await Promise.all([
+      fetchRange("notifications", r, 600), fetchRange("events", r, 400), fetchRange("callLogs", r, 150), fetchRange("appCalls", r, 150), fetchRange("screens", r, 1500),
     ]);
-    const text = await callGemini(key, buildPrompt(notifs, events, calls, appcalls));
-    el.innerHTML = '<div style="white-space:pre-wrap;line-height:1.6">' + esc(text) + "</div>" +
+    const facts = dayFacts(notifs, events, calls, appcalls, shots);
+    el.innerHTML = factsHtml(facts) + loading("Asking the AI to summarise…");
+    let text = "";
+    try { text = await callGemini(key, buildPrompt(notifs, events, calls, appcalls, facts)); }
+    catch (e) { el.innerHTML = factsHtml(facts) + errorBox(e) + '<p class="muted small">The lists above are exact (no AI). If the key is wrong or out of free quota, <a href="#" id="aiReset">change it</a>.</p>';
+      const rb = el.querySelector("#aiReset"); if (rb) rb.onclick = (ev) => { ev.preventDefault(); localStorage.removeItem("fsl_gemini_key"); close(); toast("Key cleared — tap AI summary again"); }; return; }
+    el.innerHTML = '<div class="ai-out">' + mdLite(text) + "</div>" + factsHtml(facts) +
       '<div class="muted small" style="margin-top:12px">Written by Google Gemini from this period’s captured data — a quick read, not a replacement for the details. <a href="#" id="aiForget">Forget API key</a></div>';
     const fg = el.querySelector("#aiForget"); if (fg) fg.onclick = (e) => { e.preventDefault(); localStorage.removeItem("fsl_gemini_key"); toast("API key forgotten"); close(); };
   } catch (e) {
@@ -242,24 +270,81 @@ async function aiSummary() {
 }
 
 async function callGemini(key, prompt) {
-  const url = "https://generativelanguage.googleapis.com/v1beta/models/" + GEMINI_MODEL + ":generateContent?key=" + encodeURIComponent(key);
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }) });
+  // Newer free models first; an older name that Google retired answers 404, so fall through.
+  let res = null;
+  for (const model of ["gemini-2.5-flash", "gemini-flash-latest", GEMINI_MODEL]) {
+    const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + encodeURIComponent(key);
+    res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }) });
+    if (res.status !== 404) break;
+  }
   if (!res.ok) throw new Error("Gemini " + res.status + ": " + (await res.text()).replace(/\s+/g, " ").slice(0, 160));
   const j = await res.json();
   const t = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || []).map((p) => p.text || "").join("").trim();
   return t || "The AI returned no summary (the period may have little data).";
 }
 
-function buildPrompt(notifs, events, calls, appcalls) {
+const WATCH_PKGS = { "com.google.android.youtube": "YouTube", "com.instagram.android": "Instagram", "com.zhiliaoapp.musically": "TikTok", "com.facebook.katana": "Facebook",
+  "com.snapchat.android": "Snapchat", "com.netflix.mediaclient": "Netflix", "in.startv.hotstar": "Hotstar", "com.mxtech.videoplayer.ad": "MX Player", "com.amazon.avod.thirdpartyclient": "Prime Video" };
+
+/** Exact per-day facts, computed here (no AI): what was watched, who messaged, who the child chatted
+ *  with, calls and app calls, deleted messages. Shown as-is and also given to the AI. */
+function dayFacts(notifs, events, calls, appcalls, shots) {
+  const chats = notifs.filter((n) => (n.ms || CHAT_PKGS.has(n.package)) && !isNotifNoise(n));
+  const by = (arr, f) => { const m = new Map(); arr.forEach((x) => { const k = f(x); if (k) m.set(k, (m.get(k) || 0) + 1); }); return [...m.entries()].sort((a, b) => b[1] - a[1]); };
+  const received = by(chats.filter((n) => !isOutgoing(n) && !isDeletedText(n.text)), (n) => (n.group && n.sender ? n.sender + " (in " + notifConv(n).conv + ")" : notifConv(n).conv) + " · " + (APP_NAMES[n.package] || n.app || ""));
+  const sentEv = events.filter((e) => e.type === "message" && e.dir === "out");
+  const chattedWith = by([...chats.filter((n) => isOutgoing(n)), ...sentEv], (x) => (x.conv || notifConv(x).conv) + " · " + (APP_NAMES[x.package || x.pkg] || x.app || ""));
+  // Watching: minutes estimated from screenshots of video/reel apps (one shot ≈ one capture interval).
+  const watch = new Map();
+  shots.forEach((s) => { const a = WATCH_PKGS[s.pkg]; if (a && (s.category === "video" || s.category === "reel" || s.category === "social")) { const k = a + (s.category === "reel" ? " (reels/shorts)" : ""); watch.set(k, (watch.get(k) || 0) + 1); } });
+  const titles = events.filter((e) => WATCH_PKGS[e.pkg] && (e.type === "tap" || e.type === "link") && String(e.text || "").length > 12).slice(0, 40).map((e) => WATCH_PKGS[e.pkg] + ": " + String(e.text).slice(0, 90));
+  const { orig } = matchDeleted(chats);
+  const deleted = [...orig.entries()].map(([pid, o]) => { const p = chats.find((x) => x.id === pid); return { conv: notifConv(p).conv, app: APP_NAMES[p.package] || p.app, text: o ? o.text : null, out: isOutgoing(p) }; });
+  const callRows = calls.map((c) => ({ who: c.name || c.number || "Unknown", t: c.type, d: c.duration || 0, del: c.deleted, time: c.time }));
+  const appRows = appcalls.map((c) => ({ who: c.contact || "Unknown", t: c.direction || "", app: c.app || "", media: c.media, d: c.duration || 0, time: c.time }));
+  return { received, chattedWith, watch: [...watch.entries()].sort((a, b) => b[1] - a[1]), titles, deleted, callRows, appRows };
+}
+
+function factsHtml(f) {
+  const list = (arr, fmt, emptyTxt) => arr.length ? "<ul>" + arr.slice(0, 25).map((x) => "<li>" + fmt(x) + "</li>").join("") + "</ul>" : '<p class="muted small">' + emptyTxt + "</p>";
+  return '<div class="facts">' +
+    "<h4>📺 Watched</h4>" + list(f.watch, ([k, n]) => esc(k) + ' <span class="muted small">· ' + n + " screenshots</span>", "No video / reels apps captured.") +
+    (f.titles.length ? '<details><summary class="muted small">Titles &amp; taps seen in those apps</summary>' + list(f.titles, esc, "") + "</details>" : "") +
+    "<h4>💬 Messaged the child</h4>" + list(f.received, ([k, n]) => esc(k) + ' <span class="muted small">· ' + n + " messages</span>", "No incoming messages captured.") +
+    "<h4>🗨️ Child chatted with</h4>" + list(f.chattedWith, ([k, n]) => esc(k) + ' <span class="muted small">· ' + n + " sent</span>", "No sent messages captured.") +
+    "<h4>📞 Calls</h4>" + list(f.callRows, (c) => esc(c.who) + ' <span class="muted small">· ' + esc(c.t || "") + (c.d ? " · " + Math.round(c.d / 60) + " min" : "") + " · " + esc(fmtTime(c.time || 0)) + "</span>" + (c.del ? ' <span class="del-badge">🚫 deleted on phone</span>' : ""), "No phone calls.") +
+    "<h4>📱 App calls</h4>" + list(f.appRows, (c) => esc(c.who) + ' <span class="muted small">· ' + esc(c.app) + " " + (c.media === "video" ? "video" : "voice") + " " + esc(c.t) + " · " + esc(fmtTime(c.time || 0)) + "</span>", "No WhatsApp / Instagram / other app calls.") +
+    (f.deleted.length ? "<h4>🚫 Deleted messages</h4>" + list(f.deleted, (d) => '<span class="del-badge">🚫</span> ' + esc(d.conv) + " (" + esc(d.app || "") + (d.out ? ", deleted by the child" : "") + '): <span class="del-text">' + (d.text ? esc(d.text) : "original not captured") + "</span>", "") : "") +
+    "</div>";
+}
+/** Tiny markdown: **bold**, "- " bullets and headings, safe (escaped first). */
+function mdLite(t) {
+  return esc(t).split("\n").map((l) => {
+    l = l.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+    if (/^#{1,4}\s/.test(l)) return "<h4>" + l.replace(/^#+\s/, "") + "</h4>";
+    if (/^\s*[-*•]\s/.test(l)) return '<div class="li">• ' + l.replace(/^\s*[-*•]\s/, "") + "</div>";
+    return l ? "<p>" + l + "</p>" : "";
+  }).join("");
+}
+
+function buildPrompt(notifs, events, calls, appcalls, facts) {
   const chat = notifs.filter((n) => !isNotifNoise(n)).slice(0, 300)
     .map((n) => (isOutgoing(n) ? "child" : (n.sender || "someone")) + ": " + (n.text || n.title || "")).join("\n");
   const msgs = events.filter((e) => e.type === "message").slice(0, 120).map((e) => e.text).join("\n");
   const links = events.filter((e) => e.type === "link").slice(0, 80).map((e) => e.url).join("\n");
   const callL = calls.slice(0, 60).map((c) => (c.type || "call") + " " + (c.name || c.number || "")).join("\n");
   const appc = appcalls.slice(0, 40).map((c) => (c.app || "app") + " " + (c.direction || "") + " " + (c.contact || "")).join("\n");
+  const f = facts || { watch: [], received: [], chattedWith: [], deleted: [], titles: [] };
   return "You are helping a parent review their child's phone activity for " + periodLabel() +
-    ". Below is the captured data. Write a short, calm, factual summary in 3-6 sentences of what the child did, and gently flag anything a parent might want to look at (new or unknown contacts, risky or adult links, possible scams, late-night activity, anything concerning). Use only what's in the data; don't invent. If there is little data, say so plainly.\n\n" +
+    ". Using ONLY the captured data below (never invent), write a short report with these headings, each 1-4 short bullet points:\n" +
+    "## Overview (2 sentences)\n## What they watched (apps, kind of content / topics from the titles)\n## Who messaged them\n## Who they chatted with (and what about, in a few words)\n## Calls and app calls\n## Deleted messages (what was deleted, by whom)\n## Worth a look (unknown contacts, risky/adult links, scams, bullying, late-night use) — or 'Nothing concerning'.\n" +
+    "Keep the original language of quoted messages (e.g. Telugu). Be calm and factual.\n\n" +
+    "WATCHED (screenshots per app): " + f.watch.map(([k, n]) => k + " " + n).join(", ") + "\n" +
+    (f.titles.length ? "TITLES/TAPS IN VIDEO APPS:\n" + f.titles.join("\n") + "\n" : "") +
+    "MESSAGED BY: " + f.received.slice(0, 30).map(([k, n]) => k + " (" + n + ")").join("; ") + "\n" +
+    "CHILD CHATTED WITH: " + f.chattedWith.slice(0, 30).map(([k, n]) => k + " (" + n + ")").join("; ") + "\n" +
+    (f.deleted.length ? "DELETED MESSAGES: " + f.deleted.map((d) => d.conv + (d.out ? " [deleted by child]" : "") + ": " + (d.text || "(original not captured)")).join(" | ") + "\n" : "") + "\n" +
     (chat ? "CHAT MESSAGES:\n" + chat + "\n\n" : "") +
     (msgs ? "ON-SCREEN TEXT:\n" + msgs + "\n\n" : "") +
     (links ? "LINKS OPENED:\n" + links + "\n\n" : "") +

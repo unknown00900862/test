@@ -1,6 +1,6 @@
 import { sub, getDocs, query, where, orderBy, limit, startAfter } from "../fb.js";
 import { $, esc, h, avatar, fmtDateTime, fmtDur, appEmoji, numKey, loading, empty, errorBox, toast, confirmBox, selectBar, removeSelectBar, sheet,
-  dateFilter, rangeKey } from "../util.js";
+  dateFilter, rangeKey, avatarImg, contactPhotoSrc, imageLightbox, timeAgo, isDeletedText } from "../util.js";
 import { loadContacts } from "./contacts.js";
 import { deleteCalls, setCallImportant } from "../actions.js";
 
@@ -127,13 +127,19 @@ function render(st) {
 }
 
 const pick = (r) => S.sel ? '<span class="rpick">' + (S.sel.has(r.id) ? "✓" : "") + "</span>" : "";
+function contactFor(r) {
+  const book = S.ctx.cache.get("contacts"); if (!book) return null;
+  if (r.number) { const k = numKey(r.number); return book.find((x) => (x.numbers || []).some((n) => numKey(n) === k)) || null; }
+  const n = String(r.contact || "").toLowerCase(); return n ? book.find((x) => String(x.displayName || "").toLowerCase() === n) || null : null;
+}
+const rowPic = (r, nm) => '<span class="call-pic">' + avatarImg(contactPhotoSrc(contactFor(r)), nm || r.number || "?", 38) + "</span>";
 function phoneRow(r) {
   const [ic, col] = ICON[r.type] || ["•", "var(--muted)"];
   const nm = nameFor(r);
   const right = r.type === "missed" ? "Missed" : r.type === "rejected" ? "Rejected" : fmtDur(r.duration);
   return '<div class="row tap' + (r.deleted ? " deleted" : "") + (S.sel && S.sel.has(r.id) ? " sel" : "") + '" data-id="' + esc(r.id) + '">' + pick(r) +
-    '<span class="call-ic" style="color:' + col + '">' + ic + "</span>" +
-    '<div class="grow"><div class="t1">' + (r.important ? "⭐ " : "") + esc(nm || r.number || "Unknown") + (r.deleted ? ' <span class="badge bad">Deleted on phone</span>' : "") + "</div>" +
+    rowPic(r, nm) + '<span class="call-ic call-ic-sm" style="color:' + col + '">' + ic + "</span>" +
+    '<div class="grow"><div class="t1">' + (r.important ? "⭐ " : "") + esc(nm || r.number || "Unknown") + (r.deleted ? ' <span class="del-badge">🚫 Deleted on phone</span>' : "") + "</div>" +
     '<div class="t2">' + esc(nm && r.number ? r.number + " · " : "") + esc(fmtDateTime(r.time || 0)) +
     (r.deleted && r.deletedAt ? " · deleted " + esc(fmtDateTime(r.deletedAt)) : "") + "</div></div>" +
     '<div class="r">' + esc(right) + "</div></div>";
@@ -142,8 +148,8 @@ function appRow(r) {
   const media = r.media === "video" ? "🎥 Video" : "🎙️ Voice";
   const dir = r.direction || "";
   const right = dir === "missed" ? "Missed" : r.duration ? fmtDur(r.duration) : r.state === "started" ? "In progress" : "—";
-  return '<div class="row tap' + (S.sel && S.sel.has(r.id) ? " sel" : "") + '" data-id="' + esc(r.id) + '">' + pick(r) + '<span class="call-ic">' + appEmoji(r.package) + "</span>" +
-    '<div class="grow"><div class="t1">' + (r.important ? "⭐ " : "") + esc(r.contact || "Unknown") + "</div>" +
+  return '<div class="row tap' + (r.deleted ? " deleted" : "") + (S.sel && S.sel.has(r.id) ? " sel" : "") + '" data-id="' + esc(r.id) + '">' + pick(r) + rowPic(r, r.contact) + '<span class="call-ic call-ic-sm">' + appEmoji(r.package) + "</span>" +
+    '<div class="grow"><div class="t1">' + (r.important ? "⭐ " : "") + esc(r.contact || "Unknown") + (r.deleted ? ' <span class="del-badge">🚫 Deleted on phone</span>' : "") + "</div>" +
     '<div class="t2">' + esc((r.app || "") + " · " + media + (dir ? " · " + dir : "") + " · " + fmtDateTime(r.time || 0)) + "</div></div>" +
     '<div class="r">' + esc(right) + "</div></div>";
 }
@@ -194,8 +200,28 @@ function histRow(c, isApp) {
   }
   const [ic, col] = ICON[c.type] || ["•", "var(--muted)"];
   return '<div class="row' + (c.deleted ? " deleted" : "") + '"><span class="call-ic" style="color:' + col + '">' + ic + '</span><div class="grow"><div class="t1">' +
-    esc((c.type || "call").replace(/^./, (x) => x.toUpperCase())) + (c.deleted ? ' <span class="badge bad">Deleted on phone</span>' : "") + '</div><div class="t2">' +
+    esc((c.type || "call").replace(/^./, (x) => x.toUpperCase())) + (c.deleted ? ' <span class="del-badge">🚫 Deleted on phone</span>' : "") + '</div><div class="t2">' +
     esc(c.number + " · " + fmtDateTime(c.time || 0)) + '</div></div><div class="r">' + esc(c.type === "missed" ? "Missed" : c.type === "rejected" ? "Rejected" : fmtDur(c.duration)) + "</div></div>";
+}
+
+/** Profile card: big photo (tap to enlarge) + every field we know about the person. */
+export function profileCard(contact, display, nums, { calls = [], apps = [], msgs = [] } = {}) {
+  const photo = contactPhotoSrc(contact);
+  const appsUsed = [...new Set([...apps.map((a) => a.app), ...msgs.map((m) => m.app)].filter(Boolean))];
+  const lastMsg = msgs.find((m) => !isDeletedText(m.text)) || msgs[0];
+  const rows = [
+    ["Name", esc(display || "—")],
+    ["Phone numbers", (nums.length ? nums.map((n) => '<a href="tel:' + esc(n) + '">' + esc(n) + "</a>").join("<br>") : "—")],
+    ["Saved in contacts", contact ? (contact.deleted ? '<span class="del-badge">🚫 Deleted from phone ' + esc(contact.deletedAt ? fmtDateTime(contact.deletedAt) : "") + "</span>" : '<span class="badge ok">Yes</span>') : '<span class="badge">No — unknown number</span>'],
+    ["Apps used together", appsUsed.length ? appsUsed.map(esc).join(", ") : "Phone only"],
+    ["First seen", contact && contact.firstSeen ? esc(fmtDateTime(contact.firstSeen)) : "—"],
+    ["Contact last changed", contact && contact.updatedAt ? esc(fmtDateTime(contact.updatedAt)) + ' <span class="muted small">(' + esc(timeAgo(contact.updatedAt)) + ")</span>" : "—"],
+    ["Last message", lastMsg ? esc(String(lastMsg.text || "📷 Photo").slice(0, 80)) + ' <span class="muted small">' + esc(fmtDateTime(lastMsg.time || 0)) + "</span>" : "—"],
+  ];
+  return '<div class="profile-card">' +
+    (photo ? '<img class="profile-pic tap" data-bigpic="' + esc(photo) + '" src="' + esc(photo) + '" alt="" title="Tap to enlarge">' : avatar(display || nums[0] || "?", 84)) +
+    '<div class="grow"><div class="profile-name">' + esc(display || nums[0] || "Unknown") + "</div>" +
+    '<dl class="kv">' + rows.map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>").join("") + "</dl></div></div>";
 }
 
 /** One person's full history (address-book entry, phone calls, app calls, messages).
@@ -220,9 +246,7 @@ export async function openHistory(ctx, who) {
     const talk = calls.reduce((a, c) => a + (c.type === "missed" ? 0 : c.duration || 0), 0) + apps.reduce((a, c) => a + (c.duration || 0), 0);
     const cnt = (t) => calls.filter((c) => c.type === t).length, del = calls.filter((c) => c.deleted).length;
     const all = calls.map((c) => c.time || 0).concat(apps.map((c) => c.time || 0));
-    sh.el.innerHTML =
-      '<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">' + avatar(display || number || "?", 52) + '<div><div style="font-size:18px;font-weight:700">' +
-      esc(display || number || "Unknown") + '</div><div class="muted">' + esc(nums.join(" · ") || "No number") + (contact ? ' · <span class="badge ok">In contacts</span>' : ' · <span class="badge">Not in contacts</span>') + "</div></div></div>" +
+    sh.el.innerHTML = profileCard(contact, display, nums, { calls, apps, msgs }) +
       '<div class="tiles">' +
       [["📞", calls.length, "Phone calls"], ["↙", cnt("incoming"), "Incoming"], ["↗", cnt("outgoing"), "Outgoing"], ["✕", cnt("missed"), "Missed"],
         ["📱", apps.length, "App calls"], ["⏱️", fmtDur(talk), "Talk time"], ["💬", msgs.length, "Messages"], ["🗑️", del, "Deleted on phone"]]
@@ -232,6 +256,7 @@ export async function openHistory(ctx, who) {
       '<h3 class="muted small" style="text-transform:uppercase;letter-spacing:.5px">History</h3>' +
       ([...calls.map((c) => ({ t: c.time, html: histRow(c, false) })), ...apps.map((c) => ({ t: c.time, html: histRow(c, true) }))]
         .sort((a, b) => (b.t || 0) - (a.t || 0)).map((x) => x.html).join("") || '<div class="muted">No calls found.</div>');
+    const pp = sh.el.querySelector("[data-bigpic]"); if (pp) pp.onclick = () => imageLightbox(pp.dataset.bigpic, display || number);
     const oc = sh.el.querySelector("[data-open-chat]");
     if (oc) oc.onclick = () => { ctx.cache.set("chatSearch", display); sh.close(); ctx.go("chats"); };
   } catch (e) { sh.el.innerHTML = errorBox(e); }

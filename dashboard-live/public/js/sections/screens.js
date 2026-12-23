@@ -1,6 +1,7 @@
 import { db, sub, doc, getDoc, getDocs, query, where, orderBy, limit, startAfter, getCountFromServer, setDoc } from "../fb.js";
+import { shotRows, countShotsRange } from "../shotstore.js";
 import { $, esc, h, fmtTimeSec, fmtDay, fmtDateTime, thumbSrc, fullSrc, loading, empty, errorBox, appEmoji, toast,
-  confirmBox, promptBox, selectBar, removeSelectBar } from "../util.js";
+  confirmBox, promptBox, selectBar, removeSelectBar, busy } from "../util.js";
 import { deleteShots, deleteHourFolder, setShotImportant, setHourImportant, setDayImportant, renameHour, renameDay, loadDayFlags,
   setDeviceFields, sendCommand } from "../actions.js";
 import { timeAgo } from "../util.js";
@@ -17,9 +18,22 @@ const INTERVALS = [[0, "Off"], [10000, "Every 10 s"], [20000, "Every 20 s"], [30
 // edit we trust the count the delete already wrote to the hours doc and skip the server re-count —
 // otherwise a stale aggregation would re-inflate the number we just corrected (the "still shows the
 // old count" bug). After the window the server has caught up and verify can safely reconcile again.
-const RECENT_EDIT_MS = 30000;
-const recentEdits = new Map();   // hourStart -> time last edited
-function markEdited(hourStarts) { const t = Date.now(); (hourStarts || []).forEach((hs) => recentEdits.set(+hs, t)); }
+// 10 minutes, and PERSISTED to localStorage: Firestore's server aggregation can lag well past 30s
+// after a delete (and an in-memory Map was wiped by any reload), so a stale re-count kept resurrecting
+// just-deleted screenshots. We now ignore the server count for an edited hour for a full window that
+// survives reloads, by which time the aggregation has caught up.
+const RECENT_EDIT_MS = 10 * 60000;
+const EDIT_LS_KEY = "fs_recentEdits";
+function loadEdits() {
+  try {
+    const o = JSON.parse(localStorage.getItem(EDIT_LS_KEY) || "{}"), m = new Map(), now = Date.now();
+    for (const k in o) if (now - o[k] < RECENT_EDIT_MS) m.set(+k, o[k]);
+    return m;
+  } catch (e) { return new Map(); }
+}
+const recentEdits = loadEdits();   // hourStart -> time last edited
+function saveEdits() { try { localStorage.setItem(EDIT_LS_KEY, JSON.stringify(Object.fromEntries(recentEdits))); } catch (e) {} }
+function markEdited(hourStarts) { const t = Date.now(); (hourStarts || []).forEach((hs) => recentEdits.set(+hs, t)); saveEdits(); }
 function editedRecently(hs) { const t = recentEdits.get(+hs); return t != null && Date.now() - t < RECENT_EDIT_MS; }
 
 function paintCapture(dv) {
@@ -189,7 +203,7 @@ async function verifyCounts(day) {
     let n = S.ctx.cache.get(key);
     if (n === undefined) {
       try {
-        n = (await getCountFromServer(query(sub(S.ctx.dev, "screens"), where("time", ">=", x.hourStart), where("time", "<", x.hourEnd || x.hourStart + 3600000)))).data().count;
+        n = await countShotsRange(S.ctx.dev, x.hourStart, x.hourEnd || x.hourStart + 3600000, true);
       } catch (e) { return; }
       if (S !== mine) return;
       S.ctx.cache.set(key, n);
@@ -223,7 +237,7 @@ async function loadPage() {
   let snap;
   try { snap = await getDocs(q); } catch (e) { if (S === mine) $("#scGrid", S.el).innerHTML = errorBox(e); return; }
   if (S !== mine || S.hour !== x) return;
-  S.shots = S.shots.concat(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+  S.shots = S.shots.concat(shotRows(snap).sort((a, b) => b.time - a.time));
   S.cursor = snap.docs[snap.docs.length - 1] || S.cursor;
   S.more = snap.size === PAGE;
   S.ctx.cache.set("shots:" + x.hourStart, { shots: S.shots, cursor: S.cursor, more: S.more });
@@ -317,13 +331,15 @@ async function selAction(a) {
   const keys = [...S.sel.set];
   if (a === "star" || a === "unstar") {
     const v = a === "star";
-    try {
-      if (mode === "shots") await Promise.all(keys.map((id) => setShotImportant(dev, id, v).then(() => { const s = S.shots.find((x) => x.id === id); if (s) s.important = v; })));
-      else if (mode === "hours") await Promise.all(keys.map((hs) => setHourImportant(dev, hs, v).then(() => { S.dayList.forEach((d) => d.hours.forEach((x) => { if (x.hourStart === hs) x.important = v; })); })));
-      else await Promise.all(keys.map((k) => setDayImportant(dev, k, v).then(() => { S.flags[k] = { ...(S.flags[k] || {}), important: v }; })));
-      toast((v ? "Marked " : "Unmarked ") + keys.length + " as important");
-    } catch (e) { toast("Couldn't update: " + e.message); }
+    // Optimistic: update local state + re-render NOW; the write syncs in the background. (Awaiting the
+    // write froze the ⭐ until a refresh whenever the daily write quota was used up.)
+    if (mode === "shots") keys.forEach((id) => { const s = S.shots.find((x) => x.id === id); if (s) s.important = v; });
+    else if (mode === "hours") keys.forEach((hs) => S.dayList.forEach((d) => d.hours.forEach((x) => { if (x.hourStart === hs) x.important = v; })));
+    else keys.forEach((k) => { S.flags[k] = { ...(S.flags[k] || {}), important: v }; });
+    toast((v ? "Marked " : "Unmarked ") + keys.length + " as important");
     setSelMode(mode);
+    const w = mode === "shots" ? (k) => setShotImportant(dev, k, v) : mode === "hours" ? (k) => setHourImportant(dev, +k, v) : (k) => setDayImportant(dev, k, v);
+    Promise.all(keys.map(w)).catch(() => {});
     return;
   }
   if (a === "del") {
@@ -350,10 +366,12 @@ function setSelMode2() { renderDays(); const day = S.dayList.find((d) => d.key =
 
 async function run(fn, affected) {
   const bar = S.el.querySelector(".selbar"); if (bar) bar.innerHTML = '<span class="spin"></span> Working…';
+  busy(true, "Deleting…");
   try {
     const r = await fn();
     toast("Moved " + r.deleted + " to the recycle bin" + (r.kept ? " · " + r.kept + " ⭐ kept" : ""));
   } catch (e) { toast("Delete failed: " + e.message); }
+  finally { busy(false); }
   S.sel = { mode: null, set: new Set() };
   markEdited(affected);
   invalidateAfterDelete(affected);
@@ -448,14 +466,17 @@ function openViewer(i) {
   $(".x", lb).onclick = close;
   $(".prev", lb).onclick = () => show(cur - 1);
   $(".next", lb).onclick = () => show(cur + 1);
-  $(".imp", lb).onclick = async () => {
+  $(".imp", lb).onclick = () => {
     const s = list[cur], v = !s.important;
-    try { await setShotImportant(S.ctx.dev, s.id, v); s.important = v; $(".imp", lb).innerHTML = starIc(v); toast(v ? "Marked important" : "Unmarked"); } catch (e) { toast(e.message); }
+    s.important = v; $(".imp", lb).innerHTML = starIc(v); toast(v ? "Marked important" : "Unmarked");   // optimistic
+    try { renderGrid(); } catch (e) {}
+    setShotImportant(S.ctx.dev, s.id, v).catch(() => {});
   };
   $(".del", lb).onclick = async () => {
     const s = list[cur];
     if (s.important) { toast("⭐ important — unmark it first."); return; }
     if (!(await confirmBox({ title: "Delete this screenshot?", message: "It goes to the recycle bin (7 days).", okText: "Delete" }))) return;
+    busy(true, "Deleting…");
     try {
       await deleteShots(S.ctx.dev, [s]);
       list.splice(cur, 1);
@@ -466,7 +487,7 @@ function openViewer(i) {
       const day = S.dayList && S.dayList.find((d) => d.key === S.dayKey); if (day) renderHours(day);
       toast("Moved to the recycle bin");
       if (!list.length) close(); else show(Math.min(cur, list.length - 1));
-    } catch (e) { toast("Delete failed: " + e.message); }
+    } catch (e) { toast("Delete failed: " + e.message); } finally { busy(false); }
   };
   $(".dl", lb).onclick = async () => {
     const s = list[cur], src = await fullFor(s);
